@@ -669,13 +669,19 @@ def main(argv=None):
     parser.add_argument("--engine", default="pysim",
                         choices=["pysim", "dtalite"],
                         help="simulation engine: pysim (default) or dtalite")
-    parser.add_argument("--timeout", type=int, default=3600,
-                        help="seconds to wait for one DTALite run")
+    parser.add_argument("--timeout", type=int, default=None,
+                        help="seconds to wait for one DTALite run "
+                             "(default: 3600 Sioux Falls, 5400 Baltimore -- "
+                             "a Baltimore call runs ~33 min; 3600 s would "
+                             "cut a slow iteration short)")
     args = parser.parse_args(argv)
     if not args.data_dir:
         parser.error("--data-dir is required: pass a writable sandbox copy of the DTALite inputs (DTALite_Files/ is read-only)")
 
     netconfig.configure(args.network)
+
+    if args.timeout is None:
+        args.timeout = 5400 if netconfig.is_baltimore() else 3600
 
     data_dir = Path(args.data_dir)
     result_dir = Path(args.result_dir)

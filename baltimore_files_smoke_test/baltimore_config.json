@@ -1,0 +1,25 @@
+{
+  "network": "baltimore",
+  "bridge": "none (noKB)",
+  "time_window_min": [
+    1020,
+    1080
+  ],
+  "n_internal_agents": 1768,
+  "n_choice_set_ods": 23016,
+  "choice_set_k": [
+    5
+  ],
+  "weight_pool_size": 33300,
+  "weight_seed": 42,
+  "subset_n": 2000,
+  "with_background": false,
+  "files": {
+    "agents": "input_agent.csv",
+    "links": "input_link.csv",
+    "nodes": "input_node.csv",
+    "zones": "input_zone.csv",
+    "choice_sets": "choice_sets.pkl",
+    "weights": "agent_weights.csv"
+  }
+}

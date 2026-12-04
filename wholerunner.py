@@ -13,7 +13,7 @@ demand-level sweep:
             0-10 plus UE-guidance bigloops 1-10, then mpr_aggregate.py.
   Test 3 -- Demand levels (default 20k, 30k, 40k, 50k, 60k, 70k, 80k).
             At EACH level: the four systems plus the MPR sweep at 33% and
-            66% (proposed AND UE). The 50k level is re-run, not reused.
+            66% (proposed AND UE). The baseline level is re-run, not reused.
   Test 4 -- Link-volume validation (old Test 6) at the 50k baseline only:
             volume_estimation.py over Test 1's four systems. Per-level
             prediction accuracy comes from Test 3's saved predicted/actual
@@ -44,6 +44,26 @@ Usage:
   python wholerunner.py --tests 2 --skip-aggregation
   python wholerunner.py --data-dir DTALite_Files --results-dir results
   python wholerunner.py --pool-file pool.csv --seeds 42 43
+
+Baltimore (--network baltimore; same tests, Baltimore sets):
+  The flag implies --data-dir baltimore_files and --results-dir
+  results_baltimore, baseline 276,757 agents, Test 3 levels
+  110k/165k/220k/276757/330k/385k/440k, engine dtalite, one job at a
+  time (--max-workers 1), and the stall detector off (a Baltimore
+  DTALite iteration runs ~33 min with no progress output between
+  iterations). The pool file defaults to <data-dir>/input_agent.csv
+  (the converter's peak-agent file). Above-pool Test 3 levels
+  (330k/385k/440k) cannot be sampled from the peak file: the full
+  pool is used and DTALite demand is scaled with DTASettings
+  demand_capcaity_scaling_factor -- UNCONFIRMED method, flagged in
+  the manifest; confirm with Eli + a pilot check before citing
+  above-baseline numbers. Background (EE/warmup) traffic is NOT
+  in this package: the runner is built for internal agents only;
+  marker-column / frozen-path / denominator handling lands with
+  the agent-creation phase (Phase 2). See BALTIMORE_README.md.
+
+  Smoke test (1,768-agent converter subset, 1 seed, Test 1 Proposed,
+  1-2 MSA iterations) -- see BALTIMORE_README.md for the exact command.
 
 Outputs per test under <results-dir>/ (per seed; see summary.csv):
   test1/proposed/  proposed_summary.txt, full_results/ (bigloop-10 CSVs)
@@ -99,7 +119,27 @@ DEFAULT_SEEDS = [42, 423, 454, 162, 904, 916, 91, 962, 201, 624]
 # the flag. Test 3 levels still come from --levels.
 BASELINE_LEVEL = 50000
 
+# Baltimore baseline (Dec 3, 2026): the converter's post-drop internal
+# agent count, nominally 276,757 (peak file). main() applies this as the
+# --baseline-level default when --network baltimore and the flag was not
+# given explicitly. The baseline is TBD after calibration (Phase 2) --
+# if it moves, pass --baseline-level AND --levels explicitly.
+BALTIMORE_BASELINE_LEVEL = 276757
+
+# Baltimore Test 3 levels (Dec 3, 2026): the Sioux Falls 40%-160% spread
+# around the baseline (110k/165k/220k/baseline/330k/385k/440k). The
+# baseline entry must equal --baseline-level; main() warns if it does
+# not. Levels above the pool size cannot be sampled (see
+# apply_demand_scaling in main()).
+BALTIMORE_LEVELS = [110000, 165000, 220000, 276757, 330000, 385000, 440000]
+
+# Sioux Falls Test 3 levels (unchanged).
+SIOUXFALLS_LEVELS = [20000, 30000, 40000, 50000, 60000, 70000, 80000]
+
 # Bingrong's satisfaction targets, used by preference_reaction
+# (Sioux Falls only). Baltimore has no reference targets yet: the
+# scenario commands omit --target-satisfaction for --network baltimore
+# and the reaction summary carries no Bingrong comparison line.
 TARGETS = {
     "realtime_1min": 70.49,   # real-time 1min
     "realtime_10min": 70.19,  # real-time 10min
@@ -108,7 +148,8 @@ TARGETS = {
 
 # Test 1 (Proposed) reference targets, Sun (2018) Ch.4 Tables 8 & 9.
 # Vehicle-hours target is for 54,045 agents; at 50k it is a rough
-# reference only, not a pass/fail bar.
+# reference only, not a pass/fail bar. Sioux Falls only -- Baltimore
+# has no equivalent reference targets yet (see TARGETS above).
 T1_SAT_RATE = 88.64      # % of agents whose actual choice matched UO guidance
 T1_VEH_HRS = 24719.3     # system vehicle-hours (54,045 agents)
 T1_MIN_PER_AGENT = 27.44
@@ -117,14 +158,15 @@ T1_MIN_PER_AGENT = 27.44
 V9_SCRIPTS = ["runner_parallel.py", "parallel_msa.py", "msa.py",
               "assignment.py", "realtimeassignment.py",
               "traveltimecal.py", "progress.py", "choiceset.py",
-              "netconfig.py"]
+              "netconfig.py", "dta_settings.py"]
 
 # UE-guidance sweep scripts (the UE trio + the 5 v9 support scripts +
 # netconfig.py), all next to wholerunner.py.
 UE_SWEEP_SCRIPTS = ["runner_parallel_ue.py", "parallel_msa_ue.py",
                     "msa_ue.py", "assignment.py",
                     "realtimeassignment.py", "traveltimecal.py",
-                    "progress.py", "choiceset.py", "netconfig.py"]
+                    "progress.py", "choiceset.py", "netconfig.py",
+                    "dta_settings.py"]
 
 # Simulation-engine files staged into EVERY sandbox alongside the scripts
 # above (setup_sandbox copies them for all jobs, so the engine is
@@ -558,9 +600,11 @@ def display_loop(tracker, keys, stop_event, interval=2.0):
 # ----------------------------------------------------------------------
 # Sampling: per-(seed, level) agent file from the pool
 # ----------------------------------------------------------------------
-def sample_level(pool_file, seed, level, out_csv):
-    """Sample exactly `level` agents from the pool into out_csv, plus
-    the matching sampled agent_weights CSV.
+def sample_level(pool_file, seed, level, out_csv, n=None):
+    """Sample exactly `n` agents from the pool into out_csv (default
+    n = level). The RNG level stays `level` even when n differs, so a
+    scaled level (above-pool demand) still gets its own independent
+    draw keyed by the requested level, not by the sampled count.
 
     Calls sample_pool() from sample_agents.py (built by the sampling
     layer; it must sit next to this file), passing the run seed and the
@@ -571,26 +615,17 @@ def sample_level(pool_file, seed, level, out_csv):
     missing pool file, missing sampler, wrong row count -- raises
     RuntimeError with a clear message; the caller treats that as fatal.
     Nothing here ever falls back to the old unsampled input file.
-
-    The sampled weights file is out_csv with a _weights suffix
-    (sample_agents.weights_out_path), written from the pool's
-    agent_weights.csv next to the pool file. When the pool has no
-    weights file, sampling still succeeds and a warning is logged:
-    msa.py then falls back to the users sheet (only correct up to
-    36,030 agents). Returns the sampled weights path, or None.
     """
+    if n is None:
+        n = level
     if not os.path.isfile(pool_file):
         raise RuntimeError(
             "pool file not found: %s -- generate/place the pool file "
             "(see the run README) and rerun; wholerunner will not fall "
             "back to the old input_agent_initial.csv" % pool_file)
     os.makedirs(os.path.dirname(out_csv) or ".", exist_ok=True)
-    pool_weights = os.path.join(
-        os.path.dirname(os.path.abspath(pool_file)), "agent_weights.csv")
-    out_weights = (os.path.splitext(out_csv)[0] + "_weights"
-                   + os.path.splitext(out_csv)[1])
     log("sampling %d agents from %s (seed %d, level %d) -> %s"
-        % (level, os.path.basename(pool_file), seed, level, out_csv))
+        % (n, os.path.basename(pool_file), seed, level, out_csv))
     try:
         if HERE not in sys.path:
             sys.path.insert(0, HERE)
@@ -604,10 +639,8 @@ def sample_level(pool_file, seed, level, out_csv):
                 "layer must be delivered before this run can proceed."
                 % script)
         cmd = [PY, script, "--pool-file", pool_file,
-               "--seed", str(seed), "--n", str(level),
-               "--out", out_csv, "--level", str(level),
-               "--weights-file", pool_weights,
-               "--out-weights", out_weights]
+               "--seed", str(seed), "--n", str(n),
+               "--out", out_csv, "--level", str(level)]
         rc = subprocess.run(cmd).returncode
         if rc != 0:
             raise RuntimeError(
@@ -615,10 +648,8 @@ def sample_level(pool_file, seed, level, out_csv):
                 "see its output above" % (rc, seed, level))
     else:
         try:
-            sample_agents.sample_pool(pool_file, seed, level, out_csv,
-                                      level=level,
-                                      weights_csv=pool_weights,
-                                      out_weights_csv=out_weights)
+            sample_agents.sample_pool(pool_file, seed, n, out_csv,
+                                      level=level)
         except Exception as e:
             raise RuntimeError(
                 "sample_pool() failed for seed %d level %d: %s"
@@ -627,24 +658,13 @@ def sample_level(pool_file, seed, level, out_csv):
         raise RuntimeError(
             "sampler produced no output file for seed %d level %d: %s"
             % (seed, level, out_csv))
-    n = count_csv_rows(out_csv)
-    if n != level:
+    n_out = count_csv_rows(out_csv)
+    if n_out != n:
         raise RuntimeError(
             "sampler produced %d agent rows for level %d (seed %d); "
-            "expected exactly %d" % (n, level, seed, level))
-    log("sampled %d agents (seed %d, level %d)" % (n, seed, level))
-    if os.path.isfile(pool_weights):
-        if not os.path.isfile(out_weights):
-            raise RuntimeError(
-                "sampler wrote no weights file for seed %d level %d: %s"
-                % (seed, level, out_weights))
-        log("sampled %d agent weights (seed %d, level %d)"
-            % (level, seed, level))
-        return out_weights
-    log("WARNING: no pool weights file at %s; sampled agents will "
-        "have no weights file (msa.py falls back to the users sheet)"
-        % pool_weights)
-    return None
+            "expected exactly %d" % (n_out, level, seed, n))
+    log("sampled %d agents (seed %d, level %d)" % (n_out, seed, level))
+    return out_csv
 
 
 def count_csv_rows(path):
@@ -658,18 +678,16 @@ def count_csv_rows(path):
 # Sandbox setup (fail-fast: any error here aborts before anything runs)
 # ----------------------------------------------------------------------
 def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
-                  sample_weights_csv=None):
+                  dta_settings_overrides=None):
     """Create temp/run_<pid>/<name>/ with a private DTALite_Files/ copy and
     the job's scripts. `scripts` is a list of (src_dir, filename) tuples;
     src_dir None means next to wholerunner.py, otherwise a subdir of HERE.
     When sample_csv is given, it overwrites the sandbox copy's
     input_agent_initial.csv -- that is how the per-(seed, level) sample
-    becomes the run's demand. When sample_weights_csv is given, it
-    overwrites the sandbox copy's agent_weights.csv the same way, so
-    the preference travels with the sampled agents (matched by
-    agent_id in msa.py). When it is None, the sandbox keeps whatever
-    agent_weights.csv the copytree brought in, if any. Raises on any
-    error."""
+    becomes the run's demand. `dta_settings_overrides` is an optional
+    {key: value} dict patched into the sandbox copy's DTALite_Files/
+    DTASettings.txt (Baltimore: emissions ON, demand scaling for
+    above-pool levels). Raises on any error."""
     sandbox = os.path.join(temp_root, name)
     if os.path.isdir(sandbox):
         log("removing stale sandbox %s" % sandbox)
@@ -680,17 +698,22 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
     log("%s: copying DTALite_Files -> sandbox ..." % name)
     shutil.copytree(data_dir, sandbox_data)
 
+    if dta_settings_overrides:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import dta_settings
+        settings_path = os.path.join(sandbox_data, "DTASettings.txt")
+        previous = dta_settings.patch_settings_file(
+            settings_path, dta_settings_overrides)
+        log("%s: DTASettings.txt patched in sandbox: %s"
+            % (name, ", ".join("%s %s->%s" % (k, previous.get(k), v)
+                               for k, v in dta_settings_overrides.items())))
+
     if sample_csv is not None:
         dst = os.path.join(sandbox_data, "input_agent_initial.csv")
         shutil.copy2(sample_csv, dst)
         log("%s: injected sampled agents (%s)"
             % (name, os.path.basename(sample_csv)))
-
-    if sample_weights_csv is not None:
-        dst = os.path.join(sandbox_data, "agent_weights.csv")
-        shutil.copy2(sample_weights_csv, dst)
-        log("%s: injected sampled agent weights (%s)"
-            % (name, os.path.basename(sample_weights_csv)))
 
     for src_dir, fn in scripts:
         if src_dir:
@@ -712,6 +735,22 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
         shutil.copytree(src, os.path.join(sandbox, dirname))
     log("%s: sandbox ready (%s)" % (name, sandbox))
     return sandbox
+
+
+def baltimore_settings_overrides(network, scale_factor=1.0):
+    """DTASettings.txt patches for one sandbox ({key: value}).
+
+    Baltimore: emissions ON (the converter writes output_emission_data=0
+    into baltimore_files/DTASettings.txt) and, for above-pool Test 3
+    levels, the demand scaling factor. Sioux Falls: no overrides (its
+    settings already have emissions on, and its levels never exceed the
+    200k pool). Returns {} when nothing is overridden."""
+    if network != "baltimore":
+        return {}
+    overrides = {"output_emission_data": 1}
+    if scale_factor != 1.0:
+        overrides["demand_capcaity_scaling_factor"] = "%.4f" % scale_factor
+    return overrides
 
 
 def scripts_for(scripts):
@@ -761,8 +800,10 @@ def scenario_commands(method, sandbox, seed, network="siouxfalls",
                 "--guidance-csv", guidance_csv,
                 "--data-dir", data,
                 "--result-dir", staging,
-                "--target-satisfaction", str(TARGETS[method]),
                 "--network", network, "--engine", engine]
+    # Sioux Falls only: Baltimore has no Bingrong reference targets yet.
+    if network != "baltimore":
+        reaction += ["--target-satisfaction", str(TARGETS[method])]
     return [(scenario, scenario_desc),
             (reaction, "preference reaction")]
 
@@ -823,6 +864,11 @@ def sweep_commands(sub, sandbox, seed, bigloops=None, mpr_points=None,
 #                 mark the job failed. (All jobs print tqdm/line progress
 #                 every few seconds in normal operation.)
 #   _RUN_ABS_S:   absolute backstop per _run_commands call.
+# _CMD_TIMEOUT_S bounds the one-shot subprocess calls (Test 4 volume
+# estimation, Test 2 aggregation): 4 h for Sioux Falls, 14 h for
+# Baltimore (297,732-link files instead of 76). main() sets it from
+# --network; the default below is the Sioux Falls value.
+_CMD_TIMEOUT_S = 4 * 3600
 _RUN_POLL_S = 2.0
 _RUN_STALL_S = 30 * 60  # overridden by --stall-timeout-min in main()
 _RUN_ABS_S = 18 * 3600
@@ -1114,9 +1160,12 @@ def proposed_metrics(f_uo, f_ac):
     return 100.0 * rate, tot_min / 60.0
 
 
-def generate_proposed_summary(bigloop, full_output_dir, summary_path):
+def generate_proposed_summary(bigloop, full_output_dir, summary_path,
+                            network="siouxfalls"):
     """Write proposed_summary.txt mirroring the baseline format:
-    satisfaction vs Bingrong's 88.64% and vehicle-hours vs 24,719.3.
+    satisfaction vs Bingrong's 88.64% and vehicle-hours vs 24,719.3
+    (Sioux Falls only -- Baltimore has no reference targets yet, so
+    the comparison lines are omitted there).
     Returns (satisfaction_pct, veh_hrs) for the summary.csv row."""
     f_uo = os.path.join(full_output_dir, "%dUOinfor_agent.csv" % bigloop)
     f_ac = os.path.join(full_output_dir, "%dactual_agent.csv" % bigloop)
@@ -1143,13 +1192,19 @@ def generate_proposed_summary(bigloop, full_output_dir, summary_path):
         f.write("\n")
         f.write("satisfaction: %d / %d = %.2f%%\n"
                 % (n_sat, n_common, rate_pct))
-        f.write("Bingrong target: %.2f%% (diff %+.2f pp)\n"
-                % (T1_SAT_RATE, pp))
+        if network != "baltimore":
+            f.write("Bingrong target: %.2f%% (diff %+.2f pp)\n"
+                    % (T1_SAT_RATE, pp))
         f.write("\n")
         f.write("vehicle-hours: %.2f\n" % veh_hrs)
         f.write("per-agent: %.2f min/agent\n" % per_agent)
-        f.write("Bingrong target: %.1f veh-hrs (%.2f min/agent)\n"
-                % (T1_VEH_HRS, T1_MIN_PER_AGENT))
+        if network != "baltimore":
+            f.write("Bingrong target: %.1f veh-hrs (%.2f min/agent)\n"
+                    % (T1_VEH_HRS, T1_MIN_PER_AGENT))
+        else:
+            f.write("Baltimore reference targets: none yet "
+                    "(Halbert et al. WSC 2026 reported UE 9.01 / "
+                    "behavioral 9.66 min per agent -- see manifest)\n")
     return rate_pct, veh_hrs
 
 
@@ -1487,7 +1542,8 @@ def collect_proposed(job, sandbox, results_root, seed):
         % (job["key"], len(copied), n, full))
 
     summary_path = os.path.join(out, "proposed_summary.txt")
-    generate_proposed_summary(n, full, summary_path)
+    generate_proposed_summary(n, full, summary_path,
+                              network=job.get("network", "siouxfalls"))
     _collect_engine_log(sandbox, out)
     log("%s: wrote %s" % (job["key"], summary_path))
 
@@ -1644,7 +1700,8 @@ def run_test4(results_root, seed, tracker=None):
 
     volume_estimation.py still expects the old test1..test4 layout, so
     this builds a small compatibility view (copies of the LinkMOE files
-    only -- the files are 76 links each) mapping the new layout onto
+    only -- 76 links each for Sioux Falls, 297,732 rows each for
+    Baltimore) mapping the new layout onto
     it: view/test1/full_results <- test1/proposed/full_results,
     view/test2 <- test1/rt1, view/test3 <- test1/rt10,
     view/test4 <- test1/ue. Outputs go to results/test4/. Appends one
@@ -1691,9 +1748,10 @@ def run_test4(results_root, seed, tracker=None):
             % ",".join(systems))
         t0 = time.time()
         try:
-            rc = subprocess.run(cmd, timeout=4 * 3600).returncode
+            rc = subprocess.run(cmd, timeout=_CMD_TIMEOUT_S).returncode
         except subprocess.TimeoutExpired:
-            log("ERROR: volume_estimation.py (Test 4) timed out after 4h")
+            log("ERROR: volume_estimation.py (Test 4) timed out after %dh"
+                % (_CMD_TIMEOUT_S // 3600))
             if tracker:
                 tracker.finish("t4", False)
             return False, time.time() - t0
@@ -1756,7 +1814,7 @@ def _test4_accuracies(csv_path):
 # ----------------------------------------------------------------------
 # Test 2 aggregation (mpr_aggregate.py over the collected sweeps)
 # ----------------------------------------------------------------------
-def run_aggregation(results_root, seed, tracker=None):
+def run_aggregation(results_root, seed, network="siouxfalls", tracker=None):
     """Run mpr_aggregate.py in-place on the collected Test 2 sweeps
     (no sandbox). Writes mpr_table5.csv, mpr_table6.csv and
     mpr_summary.txt into results/test2/. Returns (ok, elapsed). Raises
@@ -1773,6 +1831,7 @@ def run_aggregation(results_root, seed, tracker=None):
            "--input-dir", sweep_dir,
            "--ue-dir", ue_dir,
            "--seed", str(seed),
+           "--network", network,
            "--output-dir", out_dir]
     if tracker:
         tracker.start("t2-agg")
@@ -1780,9 +1839,10 @@ def run_aggregation(results_root, seed, tracker=None):
     log("Test 2: aggregating MPR sweep (mpr_aggregate.py) ...")
     t0 = time.time()
     try:
-        rc = subprocess.run(cmd, timeout=4 * 3600).returncode
+        rc = subprocess.run(cmd, timeout=_CMD_TIMEOUT_S).returncode
     except subprocess.TimeoutExpired:
-        log("ERROR: mpr_aggregate.py timed out after 4h; marking aggregation failed")
+        log("ERROR: mpr_aggregate.py timed out after %dh; marking aggregation failed"
+            % (_CMD_TIMEOUT_S // 3600))
         if tracker:
             tracker.finish("t2-agg", False)
         return False, time.time() - t0
@@ -1869,8 +1929,16 @@ def _manifest_agent_stats(pool_file, data_dir):
         return None, None, None, None
 
 
-def _manifest_demand_od_cells(data_dir):
-    """Nonzero cells of input_demand.csv (OD matrix), or None."""
+def _manifest_demand_od_cells(data_dir, network="siouxfalls"):
+    """Nonzero cells of input_demand.csv (OD matrix), or None.
+
+    Baltimore: input_demand.csv in baltimore_files/ is still the Sioux
+    Falls 24x24 copy, so reading it would wrongly report 528. Baltimore
+    demand is agent-file based, so there is no demand-matrix count to
+    report -- return None and let the manifest line say so (the agent
+    file's OD count is reported as od_cells_pool_file)."""
+    if network == "baltimore":
+        return None
     path = os.path.join(data_dir, "input_demand.csv")
     try:
         with open(path, newline="") as f:
@@ -1937,7 +2005,7 @@ def write_run_manifest(results_root, args, tests, data_dir, status,
     try:
         agents, dep_min, dep_max, agent_ods = _manifest_agent_stats(
             pool_file, data_dir)
-        demand_ods = _manifest_demand_od_cells(data_dir)
+        demand_ods = _manifest_demand_od_cells(data_dir, args.network)
         links = _manifest_csv_rows(os.path.join(data_dir, "input_link.csv"))
         nodes = _manifest_csv_rows(os.path.join(data_dir, "input_node.csv"))
         choice_src, choice_ods, choice_routes = _manifest_choice_set(data_dir)
@@ -1957,7 +2025,14 @@ def write_run_manifest(results_root, args, tests, data_dir, status,
         lines.append("Demand and network (read from the input files):")
         lines.append("pool_agents: %s" % _manifest_val(agents))
         lines.append("od_cells_pool_file: %s" % _manifest_val(agent_ods))
-        lines.append("od_cells_demand_file: %s" % _manifest_val(demand_ods))
+        if args.network == "baltimore":
+            lines.append("od_cells_demand_file: n/a (Baltimore demand is "
+                         "agent-file based; input_demand.csv in "
+                         "baltimore_files/ is still the Sioux Falls 24x24 "
+                         "copy -- see od_cells_pool_file)")
+        else:
+            lines.append("od_cells_demand_file: %s"
+                         % _manifest_val(demand_ods))
         lines.append("choice_set_file: %s" % _manifest_val(choice_src))
         lines.append("choice_set_od_cells: %s" % _manifest_val(choice_ods))
         lines.append("choice_set_routes_total: %s"
@@ -1974,6 +2049,20 @@ def write_run_manifest(results_root, args, tests, data_dir, status,
             lines.append("sampled_levels: %s"
                          % ", ".join("%d agents (level %d)" % (c, lv)
                                      for lv, c in sorted(sample_counts.items())))
+            # Above-pool levels: sampled count < requested level means
+            # the deficit was made up with the DTASettings demand
+            # scaling factor (UNCONFIRMED method -- see BALTIMORE_README).
+            _scaled = [(lv, c) for lv, c in sorted(sample_counts.items())
+                       if c != lv]
+            if _scaled:
+                lines.append("demand_scaling (UNCONFIRMED -- pilot check "
+                             "required before citing above-baseline "
+                             "numbers): %s"
+                             % ", ".join(
+                                 "level %d: %d agents sampled x %.4f "
+                                 "demand_capcaity_scaling_factor"
+                                 % (lv, c, lv / float(c))
+                                 for lv, c in _scaled))
         lines.append("")
         lines.append("Methods setup:")
         lines.append("standardization: meanstd28 "
@@ -2005,7 +2094,7 @@ def write_run_manifest(results_root, args, tests, data_dir, status,
                          % ", ".join(str(p) for p in args.mpr_points))
             lines.append("test3: at each level, four systems + MPR sweep "
                          "at the listed points (proposed AND UE); "
-                         "the 50k level is re-run, not reused")
+                         "the %d level is re-run, not reused" % BASELINE_LEVEL)
         if 4 in tests:
             lines.append("test4: link-volume validation at the %d-agent "
                          "baseline (volume_estimation.py over Test 1's "
@@ -2324,7 +2413,7 @@ def build_jobs(args, tests, levels, mpr_points, results_root):
                 "T%d L%d %s" % (test, level, mlabel), "rt", test, level,
                 method,
                 ["scenarios_realtime.py", "preference_reaction.py",
-                 "netconfig.py"],
+                 "netconfig.py", "dta_settings.py"],
                 os.path.join(base_dir, METHOD_DIRS[method]), "scenario",
                 lambda sb, a, m=method: scenario_commands(
                     m, sb, a.seed, a.network, a.gap_threshold, a.engine))
@@ -2332,7 +2421,8 @@ def build_jobs(args, tests, levels, mpr_points, results_root):
         jobs[prefix + "-ue"] = _job(
             prefix + "-ue", "T%d L%d UE" % (test, level), "ue", test,
             level, "ue",
-            ["scenarios_ue.py", "preference_reaction.py", "netconfig.py"],
+            ["scenarios_ue.py", "preference_reaction.py", "netconfig.py",
+             "dta_settings.py"],
             os.path.join(base_dir, "ue"), "scenario",
             lambda sb, a: scenario_commands(
                 "ue", sb, a.seed, a.network, a.gap_threshold, a.engine))
@@ -2503,20 +2593,19 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    global _RUN_STALL_S, BASELINE_LEVEL
+    global _RUN_STALL_S, _CMD_TIMEOUT_S, BASELINE_LEVEL
     if args.baseline_level < 1:
         print("ERROR: --baseline-level must be a positive integer "
               "(got %s)" % args.baseline_level, file=sys.stderr)
         sys.exit(2)
-    BASELINE_LEVEL = args.baseline_level
-    if args.stall_timeout_min <= 0:
-        _RUN_STALL_S = float('inf')
-    else:
-        _RUN_STALL_S = args.stall_timeout_min * 60
 
-    # Couple --network to data/results dirs: --network baltimore implies
-    # --data-dir baltimore_files and --results-dir results_baltimore,
-    # unless the user explicitly overrode them.
+    # Couple --network to data/results dirs and to Baltimore defaults:
+    # --data-dir baltimore_files, --results-dir results_baltimore,
+    # baseline 276,757, Test 3 levels 110k-440k, engine dtalite, one
+    # worker, stall detector off (a Baltimore DTALite iteration runs
+    # ~33 min with no progress output between iterations), 14 h
+    # one-shot command timeout. Each applies only when the user did
+    # not pass that flag explicitly.
     if args.network == "baltimore":
         import sys as _sys
         _argv = _sys.argv[1:] if argv is None else argv
@@ -2525,6 +2614,22 @@ def main(argv=None):
             args.data_dir = "baltimore_files"
         if "--results-dir" not in _argv_str and args.results_dir == "results":
             args.results_dir = "results_baltimore"
+        if "--baseline-level" not in _argv_str and args.baseline_level == 50000:
+            args.baseline_level = BALTIMORE_BASELINE_LEVEL
+        if "--levels" not in _argv_str:
+            args.levels = ",".join(str(lv) for lv in BALTIMORE_LEVELS)
+        if "--engine" not in _argv_str and args.engine == "pysim":
+            args.engine = "dtalite"
+        if "--max-workers" not in _argv_str and args.max_workers is None:
+            args.max_workers = 1
+        if "--stall-timeout-min" not in _argv_str:
+            args.stall_timeout_min = 0
+        _CMD_TIMEOUT_S = 14 * 3600
+    BASELINE_LEVEL = args.baseline_level
+    if args.stall_timeout_min <= 0:
+        _RUN_STALL_S = float('inf')
+    else:
+        _RUN_STALL_S = args.stall_timeout_min * 60
 
     raw = list(argv) if argv is not None else sys.argv[1:]
     seed_given = any(t == "--seed" or t.startswith("--seed=")
@@ -2546,6 +2651,11 @@ def main(argv=None):
         print("ERROR: %s" % e, file=sys.stderr)
         sys.exit(2)
     tests = sorted(set(tests))
+    if args.network == "baltimore" and BASELINE_LEVEL not in levels:
+        log("WARNING: --baseline-level %d is not one of the Test 3 levels "
+            "%s -- Test 3 will not re-run the baseline level; pass "
+            "--levels including %d to keep the battery consistent"
+            % (BASELINE_LEVEL, levels, BASELINE_LEVEL))
 
     data_dir = os.path.abspath(args.data_dir)
     results_root = os.path.abspath(args.results_dir)
@@ -2555,7 +2665,10 @@ def main(argv=None):
         sys.exit(2)
 
     pool_file = (os.path.abspath(args.pool_file) if args.pool_file
-                 else os.path.join(data_dir, "input_agent_pool.csv"))
+                 else os.path.join(
+                     data_dir, "input_agent.csv"
+                     if args.network == "baltimore"
+                     else "input_agent_pool.csv"))
 
     # Multi-seed mode: run the whole pipeline once per seed (each seed
     # in its own subprocess) and aggregate. Returns here; the
@@ -2606,18 +2719,37 @@ def main(argv=None):
     # Sample once per (seed, level); every job at a level shares the
     # same sampled file. A sampling failure is fatal, before any job
     # is set up.
+    #
+    # Above-pool levels (Baltimore 330k/385k/440k vs a 276,757-agent
+    # pool): the full pool is sampled and the deficit is made up with
+    # the DTALite demand scaling factor (scale_factors[level] > 1),
+    # applied per sandbox in setup_sandbox. This is the UNCONFIRMED
+    # working default -- the manifest flags every scaled level and the
+    # pilot must check it before above-baseline numbers are cited.
+    # No agent duplication is baked in.
     samples = {}
-    sample_weights = {}
     sample_counts = {}
+    scale_factors = {}
+    pool_n = count_csv_rows(pool_file)
+    log("Pool: %d agents in %s" % (pool_n, pool_file))
     try:
         for lv in sorted(needed_levels):
             out_csv = os.path.join(temp_root, "samples",
                                    "sample_seed%d_level%d.csv"
                                    % (args.seed, lv))
-            w_csv = sample_level(pool_file, args.seed, lv, out_csv)
+            n_sample = min(lv, pool_n)
+            if n_sample < lv:
+                scale_factors[lv] = lv / float(n_sample)
+                log("WARNING: level %d exceeds pool size %d -- sampling "
+                    "the full pool (%d agents) and scaling DTALite demand "
+                    "x%.4f via demand_capcaity_scaling_factor (UNCONFIRMED "
+                    "method; see BALTIMORE_README.md)"
+                    % (lv, pool_n, n_sample, scale_factors[lv]))
+            else:
+                scale_factors[lv] = 1.0
+            sample_level(pool_file, args.seed, lv, out_csv, n=n_sample)
             samples[lv] = out_csv
-            sample_weights[lv] = w_csv
-            sample_counts[lv] = lv
+            sample_counts[lv] = n_sample
     except RuntimeError as e:
         print("ERROR: sampling failed: %s" % e, file=sys.stderr)
         sys.exit(1)
@@ -2706,6 +2838,13 @@ def main(argv=None):
     # is ready (see _maybe_start_sweep).
     sandboxes = {}
     pending = {}  # job key -> job dict, waiting on its UE dependency
+    for key, job in jobs.items():
+        job["network"] = args.network
+
+    def _overrides_for(level):
+        return baltimore_settings_overrides(
+            args.network, scale_factors.get(level, 1.0))
+
     try:
         for key, job in jobs.items():
             if job.get("depends_on"):
@@ -2714,7 +2853,8 @@ def main(argv=None):
             sb = setup_sandbox(job["sandbox_name"], data_dir, temp_root,
                                job["scripts"],
                                sample_csv=samples[job["level"]],
-                               sample_weights_csv=sample_weights[job["level"]])
+                               dta_settings_overrides=_overrides_for(
+                                   job["level"]))
             if job.get("ue_routes_src"):
                 shutil.copy2(job["ue_routes_src"],
                              os.path.join(sb, "ue_routes.csv"))
@@ -2802,7 +2942,8 @@ def main(argv=None):
                 sb = setup_sandbox(job["sandbox_name"], data_dir,
                                    temp_root, job["scripts"],
                                    sample_csv=samples[job["level"]],
-                                   sample_weights_csv=sample_weights[job["level"]])
+                                   dta_settings_overrides=_overrides_for(
+                                       job["level"]))
             except Exception as e:
                 print("ERROR: sandbox setup failed for %s: %s"
                       % (key, e), file=sys.stderr)
@@ -2991,7 +3132,7 @@ def main(argv=None):
                     % (len(_p_dirs), len(_u_dirs)))
                 try:
                     ok_agg, _ = run_aggregation(results_root, args.seed,
-                                                tracker)
+                                                args.network, tracker)
                     agg_status = "ok" if ok_agg else "FAILED"
                 except RuntimeError as e:
                     print("ERROR: %s" % e, file=sys.stderr)
