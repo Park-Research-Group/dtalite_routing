@@ -1209,9 +1209,29 @@ def msa_ue(bigloop, p, p_fix, p_realtime, ue_routes_path, seed=1,
 
     shutil.copyfile(
 
+        'DTALite_Files/output_LinkMOE.csv',
+
+        f"DTALite_Files/{bigloop}UOinfor_LinkMOE.csv"
+
+    )
+
+
+
+    shutil.copyfile(
+
         'DTALite_Files/output_LinkTDMOE.csv',
 
         'DTALite_Files/UOinfor_LinkTDMOE.csv'
+
+    )
+
+
+
+    shutil.copyfile(
+
+        'DTALite_Files/output_LinkTDMOE.csv',
+
+        f"DTALite_Files/{bigloop}UOinfor_LinkTDMOE.csv"
 
     )
 

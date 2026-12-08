@@ -136,6 +136,9 @@ def load_network_baltimore(path, log):
     """Baltimore: input_link.csv -> {(u, v): free-flow minutes}."""
     freeflow = {}
     n_skipped = 0
+    n_unparsable = 0
+    n_nonpositive = 0
+    n_duplicate = 0
     with open(path, newline="", encoding="utf-8-sig") as fh:
         for row in csv.DictReader(fh):
             try:
@@ -148,13 +151,21 @@ def load_network_baltimore(path, log):
                     fft = float(row["length"]) / float(row["free_speed"]) * 60.0
             except (ValueError, TypeError, KeyError):
                 n_skipped += 1
+                n_unparsable += 1
                 continue
-            if fft <= 0 or (u, v) in freeflow:
+            if fft <= 0:
                 n_skipped += 1
+                n_nonpositive += 1
+                continue
+            if (u, v) in freeflow:
+                n_skipped += 1
+                n_duplicate += 1
                 continue
             freeflow[(u, v)] = fft
     if n_skipped:
-        log("warning: %d link rows skipped" % n_skipped)
+        log("warning: %d link rows skipped "
+            "(unparsable: %d, free-flow time <= 0: %d, duplicate link: %d)"
+            % (n_skipped, n_unparsable, n_nonpositive, n_duplicate))
     log("network: %d links" % len(freeflow))
     return freeflow
 

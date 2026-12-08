@@ -1005,6 +1005,25 @@ def main(argv=None):
         print("step 1: TDLinkMOE aggregation restored to %s min"
               % _tdmoe_prev)
 
+    if _tdmoe_prev is not None:
+        # v1.1: save the Step-1 sigma-minute TDLinkMOE for the
+        # reaction. Step 2's DTALite run (below) overwrites
+        # output_LinkTDMOE.csv at the restored 300-min
+        # aggregation, and preference_reaction.py reads that
+        # file for its tournament link times -- coarse 5-hour
+        # averages instead of the sigma-minute times the
+        # guidance was computed from. The reaction prefers this
+        # saved copy when present. Gated on the split being
+        # active (Baltimore only): Sioux Falls never takes this
+        # branch, so its reaction keeps reading the Step-2
+        # file, unchanged.
+        _guidance_tdmoe = os.path.join(result_dir,
+                                      "guidance_LinkTDMOE.csv")
+        shutil.copy(tdmoe_path, _guidance_tdmoe)
+        print("saved Step-1 TDLinkMOE to %s (%.1f GB)"
+              % (_guidance_tdmoe,
+                 os.path.getsize(_guidance_tdmoe) / 1e9))
+
     # Do NOT save the Step 1 link volumes as the Test 6 "predicted" file:
     # Step 1 assigned every agent its free-flow shortest route (the
     # interval table was empty), so its volumes are sigma-independent --

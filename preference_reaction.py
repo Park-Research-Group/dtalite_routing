@@ -99,6 +99,7 @@ CHOICE_SET_MAT = "choice set no overlap try.mat"
 NETWORK_XLSX = "SiouxFalls_net.xlsx"
 AGENT_TEMPLATE = "input_agent_initial.csv"
 LINK_TDMOE = "output_LinkTDMOE.csv"
+GUIDANCE_LINK_TDMOE = "guidance_LinkTDMOE.csv"
 AGENT_OUTPUT = "output_agent.csv"
 AGENT_INPUT = "input_agent.csv"
 
@@ -392,49 +393,74 @@ def read_choice_set(data_dir):
     return np.array(rl_rows, dtype=float), od_routes
 
 
-def read_link_times(data_dir):
+def read_link_times(data_dir, guidance_csv=None):
     """Travel time per directed link per timestamp, from the GUIDANCE run.
 
-    Returns {(from, to, ts): travel_time_in_min} from output_LinkTDMOE.csv,
+    Returns ({(from, to, ts): travel_time_in_min}, source path), from
+    output_LinkTDMOE.csv (see source note below),
     keyed by integer timestamp (MATLAB's TDlink(:,3)). Parsed with the csv
     module (not pandas): DTALite's LinkTDMOE rows can carry a trailing
     comma -- 25 fields against a 24-column header -- which silently shifts
     pandas' column parser by one. (The repo's scenarios_ue.py already
     carries a ragged-CSV reader for this reason.) Duplicate (link, ts)
     rows keep the last value.
+
+    Source (v1.1): prefer the Step-1 TDLinkMOE saved next to the
+    guidance file (guidance_LinkTDMOE.csv, written by
+    scenarios_realtime.py for Baltimore RT jobs, where Step 2's
+    DTALite run overwrites output_LinkTDMOE.csv at 300-min
+    aggregation); fall back to data_dir/output_LinkTDMOE.csv
+    otherwise (Sioux Falls RT and all UE jobs -- their Step-2 files
+    are the ones the reaction has always read).
     """
     path = os.path.join(data_dir, LINK_TDMOE)
+    if guidance_csv:
+        _saved = os.path.join(
+            os.path.dirname(os.path.abspath(guidance_csv)),
+            GUIDANCE_LINK_TDMOE)
+        if os.path.isfile(_saved):
+            path = _saved
     if not os.path.isfile(path):
         fail("%s not found in %s -- run the guidance phase (DTALite) first"
              % (LINK_TDMOE, data_dir))
+    # Stream the rows (v1.1): the Baltimore Step-1 file is ~17.8M rows,
+    # and list(csv.reader(f)) held the whole file (~15 GB) alongside
+    # the result dict. Iterating the reader keeps peak memory at the
+    # dict alone (~3 GB at full scale). Same parse, same dict.
     with open(path, "r", newline="") as f:
-        rows = list(csv.reader(f))
-    if len(rows) < 2:
-        fail("no data rows in %s" % path)
-    names = [h.strip() for h in rows[0]]
-    for col in ("from_node_id", "to_node_id", "timestamp_in_min",
-                "travel_time_in_min"):
-        if col not in names:
-            fail("column '%s' missing from %s" % (col, path))
-    i_from = names.index("from_node_id")
-    i_to = names.index("to_node_id")
-    i_ts = names.index("timestamp_in_min")
-    i_tt = names.index("travel_time_in_min")
-    tt = {}
-    for row in rows[1:]:
+        reader = csv.reader(f)
         try:
-            a = int(row[i_from].strip())
-            b = int(row[i_to].strip())
-            ts = int(float(row[i_ts].strip()))
-            val = float(row[i_tt].strip())
-        except (IndexError, TypeError, ValueError):
-            continue
-        if not np.isfinite(val):
-            continue
-        tt[(a, b, ts)] = val
+            header = next(reader)
+        except StopIteration:
+            fail("no data rows in %s" % path)
+        names = [h.strip() for h in header]
+        for col in ("from_node_id", "to_node_id", "timestamp_in_min",
+                    "travel_time_in_min"):
+            if col not in names:
+                fail("column '%s' missing from %s" % (col, path))
+        i_from = names.index("from_node_id")
+        i_to = names.index("to_node_id")
+        i_ts = names.index("timestamp_in_min")
+        i_tt = names.index("travel_time_in_min")
+        tt = {}
+        n_rows = 0
+        for row in reader:
+            n_rows += 1
+            try:
+                a = int(row[i_from].strip())
+                b = int(row[i_to].strip())
+                ts = int(float(row[i_ts].strip()))
+                val = float(row[i_tt].strip())
+            except (IndexError, TypeError, ValueError):
+                continue
+            if not np.isfinite(val):
+                continue
+            tt[(a, b, ts)] = val
+    if n_rows == 0:
+        fail("no data rows in %s" % path)
     if not tt:
         fail("no usable travel times in %s" % path)
-    return tt
+    return tt, path
 
 
 def read_agent_observations(data_dir, od_routes):
@@ -943,8 +969,12 @@ def main(argv=None):
                                  else read_choice_set(data_dir))
     print("loading link travel times ...")
     # From the GUIDANCE run's outputs: read before the reaction run
-    # overwrites the DTALite output files.
-    link_tt = read_link_times(data_dir)
+    # overwrites the DTALite output files. v1.1: for Baltimore RT
+    # jobs this is the Step-1 sigma-minute file saved next to the
+    # guidance CSV (guidance_LinkTDMOE.csv); otherwise the Step-2
+    # file in the data dir (Sioux Falls RT, all UE jobs).
+    link_tt, link_tt_source = read_link_times(data_dir,
+                                              args.guidance_csv)
     print("loading guidance-run agent observations ...")
     observed, n_obs_rows, n_unmatched = read_agent_observations(
         data_dir, od_routes)
@@ -963,7 +993,8 @@ def main(argv=None):
     log_lines.append("choice set             : %d OD cells, %d routelocation "
                      "rows" % (len(od_routes), routelocation.shape[0]))
     log_lines.append("link times             : %d (link, timestamp) cells "
-                     "from guidance output_LinkTDMOE.csv" % len(link_tt))
+                     "from %s" % (len(link_tt),
+                                  os.path.basename(link_tt_source)))
     log_lines.append("observed tt/pltt       : %d (route, timestamp) cells "
                      "from %d guidance agents (%d unmatched paths)"
                      % (len(observed), n_obs_rows, n_unmatched))
