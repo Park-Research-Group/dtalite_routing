@@ -887,8 +887,10 @@ def parse_args(argv):
     p.add_argument("--engine", default="pysim",
                    choices=["pysim", "dtalite"],
                    help="simulation engine: pysim (default) or dtalite")
-    p.add_argument("--timeout", type=int, default=3600,
-                   help="seconds to wait for DTALite (default 3600)")
+    p.add_argument("--timeout", type=int, default=None,
+                   help="seconds to wait for DTALite (default: 3600 Sioux "
+                        "Falls, 5400 Baltimore -- a Baltimore call runs "
+                        "~33 min; 3600 s would cut a slow iteration short)")
     p.add_argument("--standardize", dest="standardize", action="store_true",
                    default=True,
                    help="standardize dataset-28 tournament diffs with "
@@ -921,6 +923,8 @@ def main(argv=None):
 
     import netconfig as _nc
     _nc.configure(args.network)
+    if args.timeout is None:
+        args.timeout = 5400 if _nc.is_baltimore() else 3600
     xlsx = os.path.join(data_dir, NETWORK_XLSX)
     print("loading network, users, weights ...")
     if _nc.is_baltimore():
@@ -928,13 +932,8 @@ def main(argv=None):
             os.path.join(data_dir, "input_link.csv"))
     else:
         link_info = read_network(xlsx)
-    # agent_weights.csv (agent_id,pref) in the data dir wins whenever
-    # it is present, Baltimore or Sioux Falls alike, so preferences
-    # travel by agent_id; otherwise fall back to the users sheet.
-    if os.path.isfile(os.path.join(data_dir, "agent_weights.csv")):
-        prefs = read_users_csv(data_dir)
-    else:
-        prefs = read_users(xlsx)
+    prefs = (read_users_csv(data_dir) if _nc.is_baltimore()
+             else read_users(xlsx))
     realweights = read_realweights(xlsx)
     meanstd2 = read_meanstd2(xlsx)
     meanstd28 = read_meanstd28(xlsx)

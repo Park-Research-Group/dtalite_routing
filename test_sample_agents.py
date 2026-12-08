@@ -32,9 +32,18 @@ HEADER = (
 )
 
 
-def _synthetic_pool(path, rows_per_cell=((1, 2, 10), (1, 3, 7), (2, 1, 5))):
+HEADER_BALTIMORE = (
+    "agent_id,tour_id,from_zone_id,to_zone_id,from_origin_node_id,"
+    "to_destination_node_id,departure_time_in_min,demand_type,PCE,"
+    "information_type,vehicle_age,path_node_sequence,vehicle_type,"
+    "pricing_type,value_of_time"
+)
+
+
+def _synthetic_pool(path, rows_per_cell=((1, 2, 10), (1, 3, 7), (2, 1, 5)),
+                    header=HEADER):
     """Tiny pool with known OD cells: (from_zone, to_zone, n_rows)."""
-    lines = [HEADER]
+    lines = [header]
     agent = 0
     for fz, tz, n in rows_per_cell:
         for _ in range(n):
@@ -166,6 +175,23 @@ class TestSampleAgents(unittest.TestCase):
         self.assertEqual(int(counts[("1", "2")]), 5)   # quota 11*10/22 = 5
         self.assertEqual(int(counts[("2", "1")]), 2)   # quota 11*5/22 = 2.5
         self.assertEqual(int(counts[("1", "3")]), 4)   # quota 11*7/22 = 3.5
+
+    def test_baltimore_header_no_leading_space(self):
+        """Baltimore pool header (path_node_sequence, no leading space)
+        samples exactly like the Sioux Falls header, and the output
+        keeps the pool's own header spelling."""
+        pool_path = self.out("pool_balt.csv")
+        _synthetic_pool(pool_path, header=HEADER_BALTIMORE)
+        out = self.out("s.csv")
+        n = sample_pool(pool_path, 1, 11, out, level=20000)
+        self.assertEqual(n, 11)
+        with open(out, "rb") as f:
+            raw = f.read()
+        lines = raw.split(b"\r\n")
+        self.assertEqual(lines[0].decode("utf-8"), HEADER_BALTIMORE)
+        df = pd.read_csv(out, dtype=str, keep_default_na=False)
+        self.assertEqual(len(df), 11)
+        self.assertIn("path_node_sequence", list(df.columns))
 
     def test_missing_pool_file_fails_loudly(self):
         """Missing pool file -> FileNotFoundError naming the pool path."""

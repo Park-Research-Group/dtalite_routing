@@ -37,17 +37,19 @@ Related accepted approximations:
   which diverges from the MATLAB code.  Noted as accepted; not reimplemented.
 - Period-1 (interval 0) agents use free-flow times; MATLAB sources period-1
   information from the UO search's predicted congested conditions
-  (Each iteration.csv), measured at 1.07x-1.95x free-flow at ts = 360, which
-  can flip first-interval route rankings (~600 agents at sigma = 1).
+  (Each iteration.csv), measured at 1.07x-1.95x free-flow at
+  ts = TIME_START (360 Sioux Falls, 1020 Baltimore), which can flip
+  first-interval route rankings (~600 agents at sigma = 1).
   Rewiring period-1 sourcing was judged not worth the extra cost; see
   assign_paths.
 - Agent-experienced route times are not used: MATLAB sets tt{i,h} to the
   mean of agents' experienced travel times for observed routes; this script
   always sums per-link means.  Close but not identical.
 - Interval boundaries are left-closed/right-open (m = floor(t / sigma));
-  MATLAB phases are left-open/right-closed, so t = 360.0 exactly falls in no
-  MATLAB phase.  419/36,030 agents (1.16%) depart at exact integer minutes;
-  accepted as negligible.
+  MATLAB phases are left-open/right-closed, so t = TIME_START exactly
+  falls in no MATLAB phase. Agents departing at exact integer minutes
+  are affected -- accepted as negligible (Sioux Falls: 419/36,030
+  agents, 1.16%).
 
 Procedure
 ---------
@@ -104,6 +106,7 @@ import subprocess
 import sys
 
 import netconfig
+import dta_settings
 
 import engine as _engine_mod
 import numpy as np
@@ -589,6 +592,75 @@ def build_interval_link_times(tdmoe_df, sigma):
     return table
 
 
+def read_interval_link_times_streaming(tdmoe_path, sigma):
+    """Streaming version of read_ragged_csv + build_interval_link_times.
+
+    Same result -- {interval: {(from, to): mean travel time in min}} --
+    but the file is never held whole in memory: rows are accumulated
+    as (sum, count) per (interval, from, to) with the csv module and
+    the means are computed at the end. Baltimore's 1-min Step-1
+    TDLinkMOE is ~17.8M rows (~2 GB text); the pandas path would hold
+    the whole frame plus a copy. Used for --network baltimore; Sioux
+    Falls keeps the pandas path (76 links, tiny file). Ragged-row
+    handling mirrors read_ragged_csv: rows longer than the header are
+    trimmed only when the extra fields are empty (else an error),
+    shorter rows are padded, and rows whose four needed values do not
+    parse as numbers are skipped (matching the pandas dropna).
+    Returns (table, n_rows), where n_rows counts data rows read.
+    """
+    import math
+
+    if not os.path.isfile(tdmoe_path):
+        raise ScenarioError("required file not found: %s" % tdmoe_path)
+    needed = ["from_node_id", "to_node_id", "timestamp_in_min",
+              "travel_time_in_min"]
+    sums = {}
+    counts = {}
+    n_rows = 0
+    with open(tdmoe_path, "r", newline="") as f:
+        reader = csv.reader(f)
+        try:
+            header = [c.strip() for c in next(reader)]
+        except StopIteration:
+            raise ScenarioError("empty CSV file: %s" % tdmoe_path)
+        missing = [c for c in needed if c not in header]
+        if missing:
+            raise ScenarioError(
+                "%s is missing required columns %s (found %s)"
+                % (tdmoe_path, missing, header)
+            )
+        width = len(header)
+        idx = [header.index(c) for c in needed]
+        for row in reader:
+            if not row:
+                continue
+            n_rows += 1
+            if len(row) > width:
+                extra = row[width:]
+                if any(cell.strip() != "" for cell in extra):
+                    raise ScenarioError(
+                        "%s line %d: non-empty fields beyond the %d-column "
+                        "header" % (tdmoe_path, n_rows + 1, width)
+                    )
+                row = row[:width]
+            elif len(row) < width:
+                row = row + [""] * (width - len(row))
+            try:
+                u = int(float(row[idx[0]]))
+                v = int(float(row[idx[1]]))
+                ts = float(row[idx[2]])
+                tt = float(row[idx[3]])
+            except (TypeError, ValueError):
+                continue
+            key = (math.floor(ts / sigma), u, v)
+            sums[key] = sums.get(key, 0.0) + tt
+            counts[key] = counts.get(key, 0) + 1
+    table = {}
+    for (m, u, v), total in sums.items():
+        table.setdefault(m, {})[(u, v)] = total / counts[(m, u, v)]
+    return table, n_rows
+
+
 def route_travel_time(links, link_times, free_flow):
     """Sum of link minutes; links missing from the bin fall back to free-flow.
 
@@ -631,12 +703,13 @@ def assign_paths(agents, od_routes, free_flow, interval_table, sigma):
             # Period-1 substitution (M-RT1): MATLAB sources period-1
             # information from the UO search's predicted congested
             # conditions (Each iteration.csv), not free-flow -- measured at
-            # 1.07x-1.95x free-flow at ts = 360, which can flip first-
-            # interval route rankings (~600 agents at sigma = 1).  Rewiring
-            # period-1 sourcing was judged not worth the extra cost; the
-            # free-flow substitution stands.  (Also note this branch is dead
-            # code in practice: departures are 360-420 min, so
-            # floor(t / sigma) >= 36 always.)
+            # 1.07x-1.95x free-flow at ts = TIME_START, which can flip
+            # first-interval route rankings (~600 agents at sigma = 1).
+            # Rewiring period-1 sourcing was judged not worth the extra
+            # cost; the free-flow substitution stands.  (Also note this
+            # branch is dead code in practice: departures start at
+            # TIME_START (360 Sioux Falls, 1020 Baltimore), so
+            # floor(t / sigma) is never 0.)
             link_times = {}
             n_interval_zero += len(group)
         else:
@@ -711,12 +784,18 @@ def write_outputs(result_dir, sigma, agents, paths, template_df, meta,
                 [agent_id, path_strings[agent_id], sigma, paths[agent_id][1]]
             )
 
-    target = TARGET_VEHICLE_HOURS[sigma]
-    target_per_agent_min = target / TARGET_N_AGENTS * 60.0
-    mine_per_agent_min = vehicle_hours / n_simulated * 60.0
-    pct_diff = (
-        (mine_per_agent_min - target_per_agent_min) / target_per_agent_min * 100.0
-    )
+    target = TARGET_VEHICLE_HOURS[sigma] if not netconfig.is_baltimore() else None
+    if target is not None:
+        target_per_agent_min = target / TARGET_N_AGENTS * 60.0
+        mine_per_agent_min = vehicle_hours / n_simulated * 60.0
+        pct_diff = (
+            (mine_per_agent_min - target_per_agent_min) / target_per_agent_min * 100.0
+        )
+    else:
+        # Baltimore has no Bingrong reference targets yet.
+        target_per_agent_min = None
+        mine_per_agent_min = vehicle_hours / n_simulated * 60.0
+        pct_diff = None
 
     summary_path = os.path.join(result_dir, "realtime_summary.txt")
     with open(summary_path, "w", newline="") as f:
@@ -729,8 +808,8 @@ def write_outputs(result_dir, sigma, agents, paths, template_df, meta,
         f.write("agents simulated by DTALite: %d\n" % n_simulated)
         f.write(
             "agents in interval m = 0 (free-flow fallback; always 0 here, "
-            "departures start at t = 360 min): %d\n"
-            % stats["n_interval_zero"]
+            "departures start at t = %d min): %d\n"
+            % (netconfig.TIME_START, stats["n_interval_zero"])
         )
         f.write(
             "agents with empty X_{m-1} bin (fell back to free-flow): %d\n"
@@ -744,17 +823,21 @@ def write_outputs(result_dir, sigma, agents, paths, template_df, meta,
         f.write("total travel time: %.2f vehicle-hours\n" % vehicle_hours)
         f.write("per-agent travel time: %.2f min/agent\n" % mine_per_agent_min)
         f.write("\n")
-        f.write(
-            "Bingrong (2018) Table 4 target: %.1f vehicle-hours over %d "
-            "agents (actual traffic under true-preference reactions; rough "
-            "comparison -- this run measures predicted traffic under "
-            "shortest-route recommendations)\n" % (target, TARGET_N_AGENTS)
-        )
-        f.write("target per-agent travel time: %.2f min/agent\n" % target_per_agent_min)
-        f.write(
-            "difference vs Table-4 actual-traffic target "
-            "(rough; predicted traffic only): %+.1f%%\n" % pct_diff
-        )
+        if target is not None:
+            f.write(
+                "Bingrong (2018) Table 4 target: %.1f vehicle-hours over %d "
+                "agents (actual traffic under true-preference reactions; rough "
+                "comparison -- this run measures predicted traffic under "
+                "shortest-route recommendations)\n" % (target, TARGET_N_AGENTS)
+            )
+            f.write("target per-agent travel time: %.2f min/agent\n" % target_per_agent_min)
+            f.write(
+                "difference vs Table-4 actual-traffic target "
+                "(rough; predicted traffic only): %+.1f%%\n" % pct_diff
+            )
+        else:
+            f.write("Baltimore reference targets: none yet (no Bingrong "
+                    "Table 4 equivalent for this network).\n")
     return routes_path, summary_path, mine_per_agent_min, pct_diff
 
 
@@ -845,13 +928,33 @@ def main(argv=None):
 
     agents = template_df.sort_values("_departure").reset_index(drop=True)
     # Left-closed/right-open binning; MATLAB phases are left-open/right-closed,
-    # so t = 360.0 exactly falls in no MATLAB phase.  419/36,030 agents (1.16%)
-    # depart at exact integer minutes -- accepted as negligible.
+    # so t = TIME_START exactly falls in no MATLAB phase. Agents departing
+    # at exact integer minutes are affected -- accepted as negligible
+    # (Sioux Falls: 419/36,030, 1.16%).
     agents["interval_m"] = np.floor(
         agents["_departure"].to_numpy() / sigma
     ).astype(int)
 
     input_agent_path = os.path.join(data_dir, "input_agent.csv")
+
+    # Baltimore TDMOE split (Dec 2026): the sandbox DTASettings.txt
+    # carries TDLinkMOE_aggregation_time_interval_in_min=300 (one
+    # interval over the 60-min window), which would leave every
+    # interval after the first with an empty X bin and collapse both
+    # real-time systems to free-flow routing. Step 1 -- the only run
+    # whose TDLinkMOE is read here -- runs at sigma-minute aggregation
+    # (1 min for RT-1min, 10 min for RT-10min: the finest resolution
+    # the method needs, nothing finer); the setting is restored to the
+    # sandbox default before Step 2, so the reactive run and every
+    # later DTALite call use 300-min aggregation. Sioux Falls settings
+    # already use 1-min aggregation and are left alone. The split is
+    # per-sandbox (data_dir is the job's private copy), so it cannot
+    # leak into other jobs.
+    _tdmoe_prev = None
+    if netconfig.is_baltimore():
+        _tdmoe_prev = dta_settings.set_tdmoe_aggregation(data_dir, sigma)
+        print("step 1: TDLinkMOE aggregation %s -> %d min for this run only"
+              % (_tdmoe_prev, sigma))
 
     # Step 1: free-flow assignment -> DTALite -> observed link times.
     ff_paths, ff_stats = assign_paths(agents, od_routes, free_flow, {}, sigma)
@@ -867,19 +970,40 @@ def main(argv=None):
     run_dtalite(data_dir, engine=args.engine)
 
     tdmoe_path = os.path.join(data_dir, "output_LinkTDMOE.csv")
-    tdmoe = read_ragged_csv(
-        tdmoe_path,
-        ["from_node_id", "to_node_id", "timestamp_in_min", "travel_time_in_min"],
-    )
-    if len(tdmoe) == 0:
-        raise ScenarioError(
-            "no link-time rows in %s; DTALite produced no observations" % tdmoe_path
+    if netconfig.is_baltimore():
+        # Streaming read: Baltimore's 1-min Step-1 TDLinkMOE is ~17.8M
+        # rows (~2 GB text); the pandas path would hold the whole frame
+        # plus a copy. Same means as the pandas path, verified by
+        # construction (per-key sum/count); the smoke test checks the
+        # interval count (dozens for sigma=1, ~10 for sigma=10 -- the
+        # broken 300-min setting collapses to exactly 1 interval) and
+        # the empty-X-bin count in realtime_summary.txt.
+        interval_table, n_tdmoe = read_interval_link_times_streaming(
+            tdmoe_path, sigma)
+        if n_tdmoe == 0:
+            raise ScenarioError(
+                "no link-time rows in %s; DTALite produced no observations"
+                % tdmoe_path
+            )
+    else:
+        tdmoe = read_ragged_csv(
+            tdmoe_path,
+            ["from_node_id", "to_node_id", "timestamp_in_min", "travel_time_in_min"],
         )
-    interval_table = build_interval_link_times(tdmoe, sigma)
+        if len(tdmoe) == 0:
+            raise ScenarioError(
+                "no link-time rows in %s; DTALite produced no observations" % tdmoe_path
+            )
+        interval_table = build_interval_link_times(tdmoe, sigma)
+        n_tdmoe = len(tdmoe)
     print(
         "step 1: LinkTDMOE parsed (%d rows, %d intervals with data)"
-        % (len(tdmoe), len(interval_table))
+        % (n_tdmoe, len(interval_table))
     )
+    if _tdmoe_prev is not None:
+        dta_settings.set_tdmoe_aggregation(data_dir, int(_tdmoe_prev))
+        print("step 1: TDLinkMOE aggregation restored to %s min"
+              % _tdmoe_prev)
 
     # Do NOT save the Step 1 link volumes as the Test 6 "predicted" file:
     # Step 1 assigned every agent its free-flow shortest route (the
@@ -937,7 +1061,10 @@ def main(argv=None):
         "total travel time: %.2f vehicle-hours (%.2f min/agent)"
         % (vehicle_hours, per_agent_min)
     )
-    print("vs Bingrong Table-4 actual-traffic target (rough; predicted traffic only): %+.1f%%" % pct_diff)
+    if pct_diff is not None:
+        print("vs Bingrong Table-4 actual-traffic target (rough; predicted traffic only): %+.1f%%" % pct_diff)
+    else:
+        print("no Baltimore reference target for this comparison")
     print("wrote %s" % routes_path)
     print("wrote %s" % summary_path)
 

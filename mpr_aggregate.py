@@ -488,7 +488,8 @@ def build_table6(prop, ue, ue_provided):
     return rows
 
 
-def build_summary(prop, ue, ue_provided, input_dir, ue_dir, out_dir):
+def build_summary(prop, ue, ue_provided, input_dir, ue_dir, out_dir,
+                  network="siouxfalls"):
     L = []
     L.append("MPR sweep aggregation -- mpr_summary.txt")
     L.append("generated: %s" % datetime.datetime.now().strftime(
@@ -533,57 +534,63 @@ def build_summary(prop, ue, ue_provided, input_dir, ue_dir, out_dir):
             L.append("  %-6s <- column not found -> N/A" % metric)
     L.append("")
 
-    # Comparison vs Bingrong's Table 5 endpoints.
-    L.append("Comparison vs Bingrong dissertation Table 5 (unsatisfied %)")
-    L.append("-" * 78)
-    for mpr_int in (10, 100):
-        t = BINGRONG_TABLE5[mpr_int]
-        b = mpr_int // 10
-        if b in prop:
-            r = prop[b]
-            d = r["unsat_pct"] - t["prop_pct"]
-            L.append("%3d%% MPR: proposed unsat %.1f%% vs Bingrong %.1f%% "
-                     "(diff %+.1f pp; guidance users %d vs %d)" %
-                     (mpr_int, r["unsat_pct"], t["prop_pct"], d,
-                      r["guidance_users"], t["users"]))
-            u = ue.get(b) if ue else None
-            if u is not None:
-                du = u["unsat_pct"] - t["ue_pct"]
-                L.append("%3d%% MPR: UE unsat %.1f%% vs Bingrong %.1f%% "
-                         "(diff %+.1f pp)" %
-                         (mpr_int, u["unsat_pct"], t["ue_pct"], du))
-            elif ue_provided:
-                L.append("%3d%% MPR: UE bigloop missing -> no comparison"
+    # Comparison vs Bingrong's Table 5 endpoints (Sioux Falls only --
+    # Baltimore has no Bingrong reference targets yet).
+    if network == "baltimore":
+        L.append("Baltimore reference targets: none yet (no Bingrong "
+                 "Tables 5/6 equivalent for this network).")
+        L.append("")
+    else:
+        L.append("Comparison vs Bingrong dissertation Table 5 (unsatisfied %)")
+        L.append("-" * 78)
+        for mpr_int in (10, 100):
+            t = BINGRONG_TABLE5[mpr_int]
+            b = mpr_int // 10
+            if b in prop:
+                r = prop[b]
+                d = r["unsat_pct"] - t["prop_pct"]
+                L.append("%3d%% MPR: proposed unsat %.1f%% vs Bingrong %.1f%% "
+                         "(diff %+.1f pp; guidance users %d vs %d)" %
+                         (mpr_int, r["unsat_pct"], t["prop_pct"], d,
+                          r["guidance_users"], t["users"]))
+                u = ue.get(b) if ue else None
+                if u is not None:
+                    du = u["unsat_pct"] - t["ue_pct"]
+                    L.append("%3d%% MPR: UE unsat %.1f%% vs Bingrong %.1f%% "
+                             "(diff %+.1f pp)" %
+                             (mpr_int, u["unsat_pct"], t["ue_pct"], du))
+                elif ue_provided:
+                    L.append("%3d%% MPR: UE bigloop missing -> no comparison"
+                             % mpr_int)
+            else:
+                L.append("%3d%% MPR: proposed bigloop missing -> no comparison"
                          % mpr_int)
-        else:
-            L.append("%3d%% MPR: proposed bigloop missing -> no comparison"
-                     % mpr_int)
-    L.append("")
+        L.append("")
 
-    # Comparison vs Bingrong's Table 6 endpoints.
-    L.append("Comparison vs Bingrong dissertation Table 6 (sustainability)")
-    L.append("-" * 78)
-    for mpr_int in (0, 10, 100):
-        t = BINGRONG_TABLE6[mpr_int]
-        b = mpr_int // 10
-        if b in prop:
-            r = prop[b]
-            bits = []
-            for metric, _c, _d, unit in SUST_SPECS:
-                tgt_p, _tgt_u = t[metric]
-                v = r["sust"][metric]
-                if v is None:
-                    bits.append("%s: N/A (Bingrong %.1f %s)" %
-                                (metric, tgt_p, unit))
-                else:
-                    bits.append("%s: %s vs %.1f %s" %
-                                (metric, _fmt(v, SUST_DECIMALS[metric]),
-                                 tgt_p, unit))
-            L.append("%3d%% MPR proposed: %s" % (mpr_int, "; ".join(bits)))
-        else:
-            L.append("%3d%% MPR: proposed bigloop missing -> no comparison"
-                     % mpr_int)
-    L.append("")
+        # Comparison vs Bingrong's Table 6 endpoints.
+        L.append("Comparison vs Bingrong dissertation Table 6 (sustainability)")
+        L.append("-" * 78)
+        for mpr_int in (0, 10, 100):
+            t = BINGRONG_TABLE6[mpr_int]
+            b = mpr_int // 10
+            if b in prop:
+                r = prop[b]
+                bits = []
+                for metric, _c, _d, unit in SUST_SPECS:
+                    tgt_p, _tgt_u = t[metric]
+                    v = r["sust"][metric]
+                    if v is None:
+                        bits.append("%s: N/A (Bingrong %.1f %s)" %
+                                    (metric, tgt_p, unit))
+                    else:
+                        bits.append("%s: %s vs %.1f %s" %
+                                    (metric, _fmt(v, SUST_DECIMALS[metric]),
+                                     tgt_p, unit))
+                L.append("%3d%% MPR proposed: %s" % (mpr_int, "; ".join(bits)))
+            else:
+                L.append("%3d%% MPR: proposed bigloop missing -> no comparison"
+                         % mpr_int)
+        L.append("")
 
     L.append("Notes")
     L.append("-" * 78)
@@ -601,7 +608,7 @@ def build_summary(prop, ue, ue_provided, input_dir, ue_dir, out_dir):
                  "columns were not found in <n>actual_agent.csv.")
     L.append("- Table 5 unsatisfied % uses the guided-agent population in "
              "both files (n_common) as the denominator, matching Bingrong's "
-             "Table 5 (e.g. 4,829/24,861 = 19.4% at 10% MPR).")
+             "Table 5 (Sioux Falls example: 4,829/24,861 = 19.4% at 10% MPR).")
     L.append("- Guidance users = round(p*N) + round(p_realtime*N), the "
              "dividerand split (members + real-time users); --seed "
              "controls which agents are guided (default 42).")
@@ -632,6 +639,11 @@ def parse_args(argv=None):
     ap.add_argument("--output-dir", required=True,
                     help="directory for mpr_table5.csv, mpr_table6.csv, "
                          "mpr_summary.txt")
+    ap.add_argument("--network", default="siouxfalls",
+                    choices=["siouxfalls", "baltimore"],
+                    help="network: siouxfalls (default) or baltimore "
+                         "(skips the Bingrong Tables 5/6 comparison blocks "
+                         "-- Baltimore has no reference targets yet)")
     return ap.parse_args(argv)
 
 
@@ -663,7 +675,8 @@ def main(argv=None):
                                      os.path.abspath(args.input_dir),
                                      os.path.abspath(args.ue_dir)
                                      if ue_provided else None,
-                                     os.path.abspath(args.output_dir)))
+                                     os.path.abspath(args.output_dir),
+                                     network=args.network))
     print("wrote %s (%d data rows)" % (p5, len(build_table5(prop, ue))))
     print("wrote %s (%d data rows)" % (p6, len(build_table6(prop, ue,
                                                            ue_provided))))
