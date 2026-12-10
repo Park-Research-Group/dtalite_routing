@@ -314,6 +314,16 @@ def _generate_group(rng, units, shares, n, choice, dep_minutes, dep_shares,
         sampled_minutes = rng.choices(dep_minutes, weights=dep_shares, k=n)
     else:
         sampled_minutes = None
+    # Cap departures so DTALite's 2-decimal output can never round one up
+    # to the window's exclusive upper bound (e.g. 1080.00). A departure of
+    # 1079.999 rounds to 1080.00 in output_agent.csv, and
+    # preference_reaction rejects it (floor(1080.00) = 1080 is outside
+    # 1020-1079), which failed the first 250k calibration run. The cap
+    # keeps the departure in the same minute.
+    if dep_minutes is not None:
+        dep_cap = float(max(dep_minutes)) + 0.99
+    else:
+        dep_cap = window[1] - 0.01
     rows = []
     prefs = []
     for i in range(n):
@@ -327,6 +337,8 @@ def _generate_group(rng, units, shares, n, choice, dep_minutes, dep_shares,
         else:
             lo, hi = window
             dep = lo + rng.random() * (hi - lo)
+        if dep > dep_cap:
+            dep = dep_cap
         if use_unit_nodes:
             from_node, to_node = int(unit[2]), int(unit[3])
         else:
