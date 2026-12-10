@@ -180,6 +180,17 @@ def find_header_row(raw, required=("init", "term"), scan=15):
     return None
 
 
+# (from, to) pairs that appear more than once in input_link.csv (5,141
+# in the Baltimore file). load_network_baltimore keeps the first row's
+# free-flow time for each pair; the link-time readers below average all
+# rows for the pair, so the two tables disagree on those links. Whether
+# the duplicates are exact duplicate rows or genuine parallel links is
+# still an open data question; until it is resolved the link-time
+# readers warn when they average a duplicated pair (see
+# _try_stream_link_time_means and load_link_times).
+_DUPLICATE_LINK_PAIRS = set()
+
+
 def load_network_baltimore(path, log):
     """Baltimore: input_link.csv -> {(u, v): free-flow minutes}."""
     freeflow = {}
@@ -187,6 +198,7 @@ def load_network_baltimore(path, log):
     n_unparsable = 0
     n_nonpositive = 0
     n_duplicate = 0
+    _DUPLICATE_LINK_PAIRS.clear()
     with open(path, newline="", encoding="utf-8-sig") as fh:
         for row in csv.DictReader(fh):
             try:
@@ -196,8 +208,12 @@ def load_network_baltimore(path, log):
                 if fft_raw:
                     fft = float(fft_raw)
                 else:
+                    # free_speed = 0 raises ZeroDivisionError; it is
+                    # caught below and the row is skipped like any
+                    # other unparsable row (an explicit 0 must not
+                    # crash the run with an unhandled traceback).
                     fft = float(row["length"]) / float(row["free_speed"]) * 60.0
-            except (ValueError, TypeError, KeyError):
+            except (ValueError, TypeError, KeyError, ZeroDivisionError):
                 n_skipped += 1
                 n_unparsable += 1
                 continue
@@ -208,6 +224,7 @@ def load_network_baltimore(path, log):
             if (u, v) in freeflow:
                 n_skipped += 1
                 n_duplicate += 1
+                _DUPLICATE_LINK_PAIRS.add((u, v))
                 continue
             freeflow[(u, v)] = fft
     if n_skipped:
@@ -449,10 +466,15 @@ def read_dtalite_csv(path, log):
     return pd.DataFrame(data, columns=header)
 
 
-# "output_link.csv" was listed here but DTALite never writes it (dead entry,
-# removed 2026-10-13).
+# output_LinkMOE.csv and output_link.csv are deleted here too: the
+# post-MSA copy loop saves one of them as predicted_LinkMOE.csv, so a
+# stale copy from a previous run must never survive into this run.
+# (DTALite does not always write output_link.csv -- deleting a file
+# that does not exist is a no-op -- but when it does exist it must be
+# fresh.)
 STALE_OUTPUTS = ("output_agent.csv",
-                 "output_LinkTDMOE.csv", "Each iteration.csv")
+                 "output_LinkTDMOE.csv", "Each iteration.csv",
+                 "output_LinkMOE.csv", "output_link.csv")
 
 
 def dtalite_command(data_dir, exe_override, log):
@@ -601,8 +623,18 @@ def _try_stream_link_time_means(path, log):
                 counts[key] = counts.get(key, 0) + 1
         if header is None or not sums:
             return None
-        return {(int(u), int(v)): sums[(u, v)] / counts[(u, v)]
-                for (u, v) in sums}
+        result = {(int(u), int(v)): sums[(u, v)] / counts[(u, v)]
+                  for (u, v) in sums}
+        # Duplicated (from, to) pairs: the free-flow table keeps the
+        # first row, but this mean averages every row for the pair, so
+        # the two tables disagree on those links. Warn once per run.
+        dup = [k for k in result if k in _DUPLICATE_LINK_PAIRS]
+        if dup:
+            log("warning: %d link(s) average parallel/duplicate rows "
+                "for the same (from, to) pair (e.g. %s); the free-flow "
+                "table keeps the first row, this mean averages all of "
+                "them" % (len(dup), dup[:3]))
+        return result
     except Exception as exc:
         log("warning: streaming read failed for %s (%s), falling back to full read"
             % (path, exc))
@@ -610,7 +642,9 @@ def _try_stream_link_time_means(path, log):
 
 
 def load_link_times(data_dir, refreshed, freeflow, log):
-    for name in ("output_link.csv", "output_LinkTDMOE.csv", "Each iteration.csv"):
+    # "output_link.csv" was in this list but DTALite never writes it
+    # (and it is never in `refreshed`), so it was dead code.
+    for name in ("output_LinkTDMOE.csv", "Each iteration.csv"):
         if name not in refreshed:
             continue
         try:
@@ -669,6 +703,12 @@ def load_link_times(data_dir, refreshed, freeflow, log):
         else:
             link_time = dict(zip(zip(use["u"], use["v"]), use["tt"]))
         link_time = {(int(u), int(v)): float(t) for (u, v), t in link_time.items()}
+        dup = [k for k in link_time if k in _DUPLICATE_LINK_PAIRS]
+        if dup:
+            log("warning: %d link(s) average parallel/duplicate rows "
+                "for the same (from, to) pair (e.g. %s); the free-flow "
+                "table keeps the first row, this mean averages all of "
+                "them" % (len(dup), dup[:3]))
         log("link times: %d links from %s" % (len(link_time), name))
         return link_time
     # No usable link times came out of this DTALite run. Falling back to
@@ -705,6 +745,11 @@ def vehicle_hours(data_dir, refreshed, log):
     # Frozen background (v1.2): vehicle-hours count internal
     # agents only; warmup/EE completions are reported
     # separately (Halbert's n_wu_c / n_ee_c / n_int_c).
+    # NaN policy (same as preference_reaction.vehicle_hours):
+    # exclude-and-report. Agents with a non-numeric travel time
+    # (incomplete trips) are excluded from the sum and counted in
+    # the note -- never silently undercounted, and never a run
+    # failure on their own.
     aids = pd.to_numeric(df[aid_col], errors="coerce")
     n_int, n_ee, n_wu = count_agent_bands(aids.dropna())
     internal = aids < BACKGROUND_ID_MIN
@@ -713,14 +758,19 @@ def vehicle_hours(data_dir, refreshed, log):
         # Summing an all-NaN column yields 0.0, which would be reported as
         # "0.00 vehicle-hours"; there is really nothing to report.
         return None, "travel-time column %s is all-NaN in output_agent.csv" % tt_col
+    n_bad = int(tt.isna().sum())
     try:
         total_min = float(tt.sum())
     except Exception as exc:
         return None, "could not sum %s (%s)" % (tt_col, exc)
-    return (total_min / 60.0,
-            "summed %s over %d internal agents "
-            "(%d warmup + %d EE frozen, excluded)"
-            % (tt_col, int(internal.sum()), n_wu, n_ee))
+    n_valid = int(tt.notna().sum())
+    note = ("summed %s over %d internal agents with a valid travel "
+            "time (%d warmup + %d EE frozen, excluded)"
+            % (tt_col, n_valid, n_wu, n_ee))
+    if n_bad:
+        note += ("; %d internal agent(s) excluded: non-numeric travel "
+                 "time (incomplete trips)" % n_bad)
+    return (total_min / 60.0, note)
 
 
 def main(argv=None):
@@ -962,17 +1012,24 @@ def _run(args, data_dir, result_dir, log, t_start):
     # Test 6 (Future Traffic Conditions Estimation): save the final MSA
     # iteration link volumes as the "predicted" UE condition.  The reaction
     # phase (preference_reaction.py) will generate the "actual" volumes.
-    # Copy before anything else touches data_dir.
-    for _link_file in ("output_LinkMOE.csv", "output_link.csv",
-                       "output_LinkTDMOE.csv"):
+    # Copy before anything else touches data_dir. Only a LinkMOE-format
+    # file (output_LinkMOE.csv or output_link.csv) may be copied as
+    # predicted_LinkMOE.csv: output_LinkTDMOE.csv is a time-dependent
+    # file with different columns, and copying it under the LinkMOE
+    # name made the GEH script read it as all-zero volumes. The copied
+    # file must also have been refreshed by THIS run's final DTALite
+    # call (it is in `refreshed`); a file that merely exists on disk
+    # may be stale from a previous run.
+    for _link_file in ("output_LinkMOE.csv", "output_link.csv"):
         _src = data_dir / _link_file
-        if _src.is_file():
+        if _src.is_file() and _link_file in refreshed:
             shutil.copy(str(_src), str(result_dir / "predicted_LinkMOE.csv"))
             log("saved predicted link volumes to %s"
                 % (result_dir / "predicted_LinkMOE.csv"))
             break
     else:
-        log("warning: no link volume file found after MSA; "
+        log("warning: no fresh link volume file (output_LinkMOE.csv / "
+            "output_link.csv) was written by the final MSA iteration; "
             "predicted volumes not saved for Test 6")
 
     veh_hours, veh_note = vehicle_hours(data_dir, refreshed, log)

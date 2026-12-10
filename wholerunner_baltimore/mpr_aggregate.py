@@ -257,8 +257,9 @@ def mpr_label(bigloop):
 
 
 def dividerand(driver_ids, p, p_realtime, p_fix, seed=1):
-    """Replicates msa.py dividerand. Uses numpy if available, else
-    Python random.
+    """Replicates msa.py dividerand exactly (same RNG, same shuffle,
+    same split: member and realtime rounded, fix takes the remainder).
+    Uses numpy if available, else Python random.
 
     NOTE: Exact agent IDs may differ from MATLAB/Bingrong's due to RNG
     differences, but the COUNT of guided agents matches
@@ -275,7 +276,11 @@ def dividerand(driver_ids, p, p_realtime, p_fix, seed=1):
         n = len(driver_ids)
         n_member = int(round(p * n))
         n_realtime = int(round(p_realtime * n))
-        n_fix = int(round(p_fix * n))
+        # Exact split, matching msa.py dividerand: member and realtime
+        # are rounded, fix takes the remainder, so every agent is
+        # assigned exactly once at any (p, N). Rounding all three
+        # independently could drop an agent (e.g. at p=0.33).
+        n_fix = n - n_member - n_realtime
         member = driver_ids[:n_member]
         realtime_user = driver_ids[n_member:n_member + n_realtime]
         fix_user = driver_ids[n_member + n_realtime:
@@ -291,9 +296,11 @@ def dividerand(driver_ids, p, p_realtime, p_fix, seed=1):
     n = len(ids)
     n_member = int(round(p * n))
     n_realtime = int(round(p_realtime * n))
+    n_fix = n - n_member - n_realtime
     return (set(ids[:n_member]),
             set(ids[n_member:n_member + n_realtime]),
-            set())
+            set(ids[n_member + n_realtime:
+                    n_member + n_realtime + n_fix]))
 
 
 def mpr_schedule(bigloop):
@@ -321,7 +328,17 @@ def guided_agent_ids(bigloop, n_agents, seed):
     """
     p, p_realtime, p_fix = mpr_schedule(bigloop)
     # Agent IDs are 0..n_agents-1 (matching msa.py driver_ids =
-    # np.arange(dsize))
+    # np.arange(dsize)). ORDER ASSUMPTION: this replication is exact
+    # only because the internal agents occupy file rows 0..n_agents-1
+    # contiguously (the converter's pool order and parametric
+    # generation are both internal-first, EE then warmup appended
+    # after). If the agent file order ever changes (e.g. sorted by
+    # departure, or EE interleaved), msa.py shuffles the actual
+    # internal row positions while this shuffles 0..n-1, and the
+    # satisfaction would be computed over the wrong agents. The
+    # caller (analyze_bigloop) maps positions to agent IDs via the
+    # file-row order; that mapping is only valid under this
+    # contiguity assumption.
     member, realtime, _fix = dividerand(range(n_agents), p, p_realtime,
                                         p_fix, seed=seed)
     return member | realtime

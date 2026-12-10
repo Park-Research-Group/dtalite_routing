@@ -35,10 +35,16 @@ Agent groups (counts are exact; OD counts match the shares in
 expectation, not exactly):
   internal peak  N agents, departures 1020-1079 (empirical profile).
       Agent IDs 1..N. from/to nodes from the chosen path (first/last).
-  EE             E agents, departures uniform 960-1080.
+  EE             E agents, departures uniform 1020-1080 (peak hour
+                 only -- see EE_WINDOW note below).
       Agent IDs 60,000,001... (Halbert's EE band, >= 60,000,000).
-      from/to nodes from the EE distribution row (the crossing
-      endpoint nodes), NOT from the path.
+      from/to nodes from the sampled path's first/last nodes (like
+      internal/warmup). The EE distribution row's crossing nodes only
+      affect sampling weight: a zone pair with more crossings gets a
+      larger share of the EE agents; they do NOT set the agent's
+      from/to nodes, because DTALite requires from/to to match the
+      path's endpoints and the choice set for one (oz, dz) unions
+      paths from several crossings.
   warmup         W agents, departures 960-1019 (empirical profile).
       Agent IDs 70,000,001... (Halbert's warmup band, >= 70,000,000).
       from/to nodes from the chosen path (first/last).
@@ -95,7 +101,16 @@ WARMUP_ID_BASE = 70000000
 # Departure windows (minutes since midnight).
 INTERNAL_WINDOW = (1020.0, 1080.0)   # 5:00-6:00 PM peak hour
 WARMUP_WINDOW = (960.0, 1020.0)      # 4:00-5:00 PM warmup hour
-EE_WINDOW = (960.0, 1080.0)          # EE spans both hours
+EE_WINDOW = (1020.0, 1080.0)        # EE departs in the peak hour only.
+# NOTE: EE used to span 960-1080 (both hours), but the converter
+# writes DTASettings with simulation_start_time_in_min=1020 and
+# demand_loading_start_time_in_min=1020 (Halbert used 900-1200).
+# Agents departing before 1020 are outside the simulation window,
+# and DTALite exits early with empty output (Test 2 failed in ~1
+# min at the first DTALite call, 43 s in, no LinkMOE). So EE is
+# restricted to 1020-1080 until the simulation window is widened
+# to 960. The full 960-1080 EE preload (and warmup, which also
+# departs 960-1019) needs that window widening as a follow-up.
 
 SHARE_TOL = 1e-6
 
@@ -198,10 +213,17 @@ def read_ee_distribution(path):
     return rows
 
 
-def read_departure_profile(path):
+def read_departure_profile(path, expected_range=None):
     """Read minute, share. Returns a list of (minute, share) sorted by
     minute. Minutes are integer bins; shares sum to 1.0. Minutes with
-    a zero share are kept (they simply never get sampled)."""
+    a zero share are kept (they simply never get sampled).
+
+    expected_range is (lo, hi): when given, every minute with a
+    nonzero share must fall in [lo, hi], else ValueError. A stray
+    out-of-range minute (e.g. 1080 in the internal profile) would
+    otherwise generate departures outside the simulation and reaction
+    windows -- the departure cap only keeps them in the same minute,
+    it does not move them into the window."""
     if not os.path.isfile(path):
         raise FileNotFoundError("departure profile not found: %s" % path)
     rows = []
@@ -216,6 +238,14 @@ def read_departure_profile(path):
             rows.append((minute, share))
     if not rows:
         raise ValueError("departure profile is empty: %s" % path)
+    if expected_range is not None:
+        lo, hi = expected_range
+        bad = sorted(m for m, s in rows if s > 0 and not (lo <= m <= hi))
+        if bad:
+            raise ValueError(
+                "departure profile %s has nonzero-share minute(s) "
+                "outside the expected range %d-%d: %s"
+                % (path, lo, hi, bad[:10]))
     total = sum(s for _, s in rows)
     if abs(total - 1.0) > SHARE_TOL:
         raise ValueError("departure profile shares sum to %.12g, not 1.0: %s"
@@ -227,14 +257,39 @@ def read_departure_profile(path):
 def load_choice_sets(path):
     """Load choice_sets.pkl (the converter's format):
     {(origin_zone, dest_zone): [[node ids], ...]}. Returns the dict.
-    Raises on a missing file or a malformed pickle."""
+    Raises on a missing file or a malformed pickle.
+
+    Paths with fewer than 2 nodes are dropped, and ODs left with no
+    path are dropped: a 1-node path has no link to simulate, and the
+    UE loader (scenarios_ue.py) drops 1-node paths while the reaction
+    loader used to keep them, which misaligned the route indices
+    between the two phases. The agent generator must never sample a
+    1-node or empty path (rng.choice on an empty path raised
+    IndexError)."""
     if not os.path.isfile(path):
         raise FileNotFoundError("choice set not found: %s" % path)
     with open(path, "rb") as fh:
         choice = pickle.load(fh)
     if not isinstance(choice, dict) or not choice:
         raise ValueError("choice set is empty or malformed: %s" % path)
-    return choice
+    n_bad_paths = 0
+    n_bad_ods = 0
+    cleaned = {}
+    for od, paths in choice.items():
+        kept = [p for p in paths if p and len(p) >= 2]
+        n_bad_paths += len(paths) - len(kept)
+        if not kept:
+            n_bad_ods += 1
+            continue
+        cleaned[od] = kept
+    if n_bad_paths:
+        log("choice set: dropped %d path(s) with fewer than 2 nodes "
+            "(%d OD(s) left with no path and dropped)"
+            % (n_bad_paths, n_bad_ods))
+    if not cleaned:
+        raise ValueError("choice set has no usable (>= 2-node) paths: %s"
+                         % path)
+    return cleaned
 
 
 def _filter_to_choice_set(dist, choice, label):
@@ -248,7 +303,10 @@ def _filter_to_choice_set(dist, choice, label):
     for row in dist:
         od = (row[0], row[1])
         paths = choice.get(od)
-        if not paths or not any(p for p in paths):
+        # A path counts only if it has at least 2 nodes: empty and
+        # 1-node paths are dropped by load_choice_sets, but this check
+        # also guards a choice set loaded by another path.
+        if not paths or not any(p and len(p) >= 2 for p in paths):
             dropped += 1
             continue
         kept.append(row)
@@ -288,9 +346,12 @@ def _generate_group(rng, units, shares, n, choice, dep_minutes, dep_shares,
 
     units: the sampling units for this group. For internal/warmup a
         unit is an OD pair (oz, dz); for EE a unit is a full row
-        (oz, dz, from_node, to_node) so that two crossings between the
-        same zone pair (different endpoint nodes) stay distinct.
-        The choice set is always looked up by (oz, dz) = unit[:2].
+        (oz, dz, from_node, to_node). The per-crossing units only
+        affect sampling weight: a zone pair with two crossings gets
+        twice the share of a pair with one. They do NOT keep crossings
+        distinct in the output -- from/to nodes always come from the
+        sampled path's endpoints (use_unit_nodes must stay False), and
+        the choice set is looked up by (oz, dz) = unit[:2].
     shares: the (renormalized) share for each unit.
     dep_minutes/dep_shares: the empirical departure profile, or None
         for uniform EE departures over `window`.
@@ -407,7 +468,8 @@ def generate_agents(data_dir, dist_dir, n_internal, n_ee, n_warmup,
         dist = read_od_distribution(
             os.path.join(dist_dir, "internal_od_distribution.csv"))
         prof = read_departure_profile(
-            os.path.join(dist_dir, "internal_departure_profile.csv"))
+            os.path.join(dist_dir, "internal_departure_profile.csv"),
+            expected_range=(1020, 1079))
         dist, dropped = _filter_to_choice_set(dist, choice, "internal")
         units = [(o, d) for o, d, _ in dist]
         shares = [s for _, _, s in dist]
@@ -425,7 +487,7 @@ def generate_agents(data_dir, dist_dir, n_internal, n_ee, n_warmup,
     else:
         stats["internal"] = {"n": 0, "ods_kept": 0, "ods_dropped": 0}
 
-    # --- EE (960-1080, uniform departures) ---
+    # --- EE (1020-1080, uniform departures; peak hour only) ---
     if n_ee > 0:
         dist = read_ee_distribution(
             os.path.join(dist_dir, "ee_od_distribution.csv"))
@@ -449,7 +511,8 @@ def generate_agents(data_dir, dist_dir, n_internal, n_ee, n_warmup,
         dist = read_od_distribution(
             os.path.join(dist_dir, "warmup_od_distribution.csv"))
         prof = read_departure_profile(
-            os.path.join(dist_dir, "warmup_departure_profile.csv"))
+            os.path.join(dist_dir, "warmup_departure_profile.csv"),
+            expected_range=(960, 1019))
         dist, dropped = _filter_to_choice_set(dist, choice, "warmup")
         units = [(o, d) for o, d, _ in dist]
         shares = [s for _, _, s in dist]
@@ -502,7 +565,7 @@ def main(argv=None):
     ap.add_argument("--n-internal", type=int, default=0,
                     help="internal peak agents (departures 1020-1079)")
     ap.add_argument("--n-ee", type=int, default=0,
-                    help="EE agents (departures uniform 960-1080)")
+                    help="EE agents (departures uniform 1020-1080)")
     ap.add_argument("--n-warmup", type=int, default=0,
                     help="warmup agents (departures 960-1019)")
     ap.add_argument("--seed", type=int, default=42,

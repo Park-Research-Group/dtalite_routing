@@ -698,7 +698,16 @@ def read_interval_link_times_streaming(tdmoe_path, sigma):
                 v = int(float(row[idx[1]]))
                 ts = float(row[idx[2]])
                 tt = float(row[idx[3]])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                # int(float("inf")) raises OverflowError (not ValueError);
+                # unparseable node ids / timestamps are skipped like the
+                # pandas path's dropna.
+                continue
+            # Mirror the pandas path's dropna: a NaN (or inf) travel time
+            # would poison the whole interval mean to NaN, and a NaN
+            # timestamp would crash math.floor below (ValueError: cannot
+            # convert float NaN to integer). Skip non-finite rows.
+            if not (math.isfinite(ts) and math.isfinite(tt)):
                 continue
             key = (math.floor(ts / sigma), u, v)
             sums[key] = sums.get(key, 0.0) + tt
@@ -1025,54 +1034,60 @@ def main(argv=None):
               % (_tdmoe_prev, sigma))
 
     # Step 1: free-flow assignment -> DTALite -> observed link times.
-    ff_paths, ff_stats = assign_paths(agents, od_routes, free_flow, {}, sigma)
-    print(
-        "step 1: free-flow assignment "
-        "(%d agents without a valid OD, %d background frozen)"
-        % (ff_stats["n_missing_od"], ff_stats["n_background"])
-    )
-    write_input_agent(
-        template_path, input_agent_path, meta["agent_col"], meta["path_col"],
-        {a: p[0] for a, p in ff_paths.items()},
-    )
-    print("step 1: running DTALite ...")
-    run_dtalite(data_dir, engine=args.engine)
-
-    tdmoe_path = os.path.join(data_dir, "output_LinkTDMOE.csv")
-    if netconfig.is_baltimore():
-        # Streaming read: Baltimore's 1-min Step-1 TDLinkMOE is ~17.8M
-        # rows (~2 GB text); the pandas path would hold the whole frame
-        # plus a copy. Same means as the pandas path, verified by
-        # construction (per-key sum/count); the smoke test checks the
-        # interval count (dozens for sigma=1, ~10 for sigma=10 -- the
-        # broken 300-min setting collapses to exactly 1 interval) and
-        # the empty-X-bin count in realtime_summary.txt.
-        interval_table, n_tdmoe = read_interval_link_times_streaming(
-            tdmoe_path, sigma)
-        if n_tdmoe == 0:
-            raise ScenarioError(
-                "no link-time rows in %s; DTALite produced no observations"
-                % tdmoe_path
-            )
-    else:
-        tdmoe = read_ragged_csv(
-            tdmoe_path,
-            ["from_node_id", "to_node_id", "timestamp_in_min", "travel_time_in_min"],
+    # The aggregation restore is in a finally block: if the Step-1
+    # DTALite run or the TDLinkMOE read raises, the sandbox setting
+    # must still be restored to the 300-min default, or a partially
+    # failed job leaves its sandbox in a modified state.
+    try:
+        ff_paths, ff_stats = assign_paths(agents, od_routes, free_flow, {}, sigma)
+        print(
+            "step 1: free-flow assignment "
+            "(%d agents without a valid OD, %d background frozen)"
+            % (ff_stats["n_missing_od"], ff_stats["n_background"])
         )
-        if len(tdmoe) == 0:
-            raise ScenarioError(
-                "no link-time rows in %s; DTALite produced no observations" % tdmoe_path
+        write_input_agent(
+            template_path, input_agent_path, meta["agent_col"], meta["path_col"],
+            {a: p[0] for a, p in ff_paths.items()},
+        )
+        print("step 1: running DTALite ...")
+        run_dtalite(data_dir, engine=args.engine)
+
+        tdmoe_path = os.path.join(data_dir, "output_LinkTDMOE.csv")
+        if netconfig.is_baltimore():
+            # Streaming read: Baltimore's 1-min Step-1 TDLinkMOE is ~17.8M
+            # rows (~2 GB text); the pandas path would hold the whole frame
+            # plus a copy. Same means as the pandas path, verified by
+            # construction (per-key sum/count); the smoke test checks the
+            # interval count (dozens for sigma=1, ~10 for sigma=10 -- the
+            # broken 300-min setting collapses to exactly 1 interval) and
+            # the empty-X-bin count in realtime_summary.txt.
+            interval_table, n_tdmoe = read_interval_link_times_streaming(
+                tdmoe_path, sigma)
+            if n_tdmoe == 0:
+                raise ScenarioError(
+                    "no link-time rows in %s; DTALite produced no observations"
+                    % tdmoe_path
+                )
+        else:
+            tdmoe = read_ragged_csv(
+                tdmoe_path,
+                ["from_node_id", "to_node_id", "timestamp_in_min", "travel_time_in_min"],
             )
-        interval_table = build_interval_link_times(tdmoe, sigma)
-        n_tdmoe = len(tdmoe)
-    print(
-        "step 1: LinkTDMOE parsed (%d rows, %d intervals with data)"
-        % (n_tdmoe, len(interval_table))
-    )
-    if _tdmoe_prev is not None:
-        dta_settings.set_tdmoe_aggregation(data_dir, int(_tdmoe_prev))
-        print("step 1: TDLinkMOE aggregation restored to %s min"
-              % _tdmoe_prev)
+            if len(tdmoe) == 0:
+                raise ScenarioError(
+                    "no link-time rows in %s; DTALite produced no observations" % tdmoe_path
+                )
+            interval_table = build_interval_link_times(tdmoe, sigma)
+            n_tdmoe = len(tdmoe)
+        print(
+            "step 1: LinkTDMOE parsed (%d rows, %d intervals with data)"
+            % (n_tdmoe, len(interval_table))
+        )
+    finally:
+        if _tdmoe_prev is not None:
+            dta_settings.set_tdmoe_aggregation(data_dir, int(_tdmoe_prev))
+            print("step 1: TDLinkMOE aggregation restored to %s min"
+                  % _tdmoe_prev)
 
     if _tdmoe_prev is not None:
         # v1.1: save the Step-1 sigma-minute TDLinkMOE for the

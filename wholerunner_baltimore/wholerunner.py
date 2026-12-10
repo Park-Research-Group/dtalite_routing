@@ -63,7 +63,9 @@ Baltimore (--network baltimore; same tests, Baltimore sets):
   from the pool file, agents are generated per level from OD
   distributions (see agent_generation.py) -- N internal peak agents,
   E EE agents (--ee-agents, default 0) and W warmup agents
-  (--warmup-agents, or --warmup-scale * N, default scale 1.0). The
+  (--warmup-agents, or --warmup-scale * N, default scale 0.0 --
+  warmup is opt-in; the old 1.0 default silently generated as many
+  warmup agents as internal agents). The
   generated file is injected as input_agent_initial.csv and the
   generated weights as agent_weights.csv; demand scaling is not used
   (exact counts). The distribution CSVs live in --dist-dir (default:
@@ -769,7 +771,8 @@ def count_csv_rows(path):
 # Sandbox setup (fail-fast: any error here aborts before anything runs)
 # ----------------------------------------------------------------------
 def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
-                  dta_settings_overrides=None, weights_csv=None):
+                  dta_settings_overrides=None, weights_csv=None,
+                  demand_window_start=None):
     """Create temp/run_<pid>/<name>/ with a private DTALite_Files/ copy and
     the job's scripts. `scripts` is a list of (src_dir, filename) tuples;
     src_dir None means next to wholerunner.py, otherwise a subdir of HERE.
@@ -802,6 +805,19 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
         log("%s: DTASettings.txt patched in sandbox: %s"
             % (name, ", ".join("%s %s->%s" % (k, previous.get(k), v)
                                for k, v in dta_settings_overrides.items())))
+
+    if demand_window_start is not None:
+        # Warmup present: the demand file's loading window must start
+        # at 960 too, matching the widened DTASettings window above.
+        # (The converter writes 1020-1080; without this the warmup
+        # agents departing 960-1019 are never loaded.)
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import dta_settings
+        prev_start = dta_settings.patch_demand_file_list_start(
+            sandbox_data, demand_window_start)
+        log("%s: input_demand_file_list.csv start %s->%s in sandbox"
+            % (name, prev_start, demand_window_start))
 
     if sample_csv is not None:
         dst = os.path.join(sandbox_data, "input_agent_initial.csv")
@@ -837,19 +853,33 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
     return sandbox
 
 
-def baltimore_settings_overrides(network, scale_factor=1.0):
+def baltimore_settings_overrides(network, scale_factor=1.0, warmup=False):
     """DTASettings.txt patches for one sandbox ({key: value}).
 
     Baltimore: emissions ON (the converter writes output_emission_data=0
     into baltimore_files/DTASettings.txt) and, for above-pool Test 3
-    levels, the demand scaling factor. Sioux Falls: no overrides (its
-    settings already have emissions on, and its levels never exceed the
-    200k pool). Returns {} when nothing is overridden."""
+    levels, the demand scaling factor. When warmup agents are present
+    (warmup=True), the simulation window is widened to start at 960:
+    the converter writes simulation_start_time_in_min=1020 and
+    demand_loading_start_time_in_min=1020 (Halbert used 900-1200), but
+    warmup departs 960-1019, so without this DTALite never loads the
+    warmup agents and exits early with empty output -- the same failure
+    the EE 960-1080 departures caused in Test 2. The widening only
+    applies when warmup is actually present; runs with
+    --warmup-agents 0 keep the 1020 window. The reaction window
+    (netconfig TIME_START=1020, 60 periods) is unchanged -- it still
+    covers the 1020-1079 peak hour -- and the GEH hour columns are
+    clock hours, so the widening does not shift them. Sioux Falls: no
+    overrides (its settings already have emissions on, and its levels
+    never exceed the 200k pool). Returns {} when nothing is overridden."""
     if network != "baltimore":
         return {}
     overrides = {"output_emission_data": 1}
     if scale_factor != 1.0:
         overrides["demand_capcaity_scaling_factor"] = "%.4f" % scale_factor
+    if warmup:
+        overrides["simulation_start_time_in_min"] = 960
+        overrides["demand_loading_start_time_in_min"] = 960
     return overrides
 
 
@@ -888,10 +918,16 @@ def scenario_commands(method, sandbox, seed, network="siouxfalls",
         scenario_desc = "real-time sigma=%d (guidance)" % sigma
         guidance_csv = os.path.join(staging, "realtime_routes.csv")
     else:  # ue
+        # --max-iters is passed explicitly: UE_MAX_ITERS is the single
+        # source of truth for the cap (scenarios_ue.py's argparse
+        # default happens to be 20, but the wholerunner must own it --
+        # otherwise a default change there would silently change the
+        # cap while the manifest still claimed 20).
         scenario = [PY, os.path.join(sandbox, "scenarios_ue.py"),
                     "--data-dir", data, "--result-dir", staging,
                     "--seed", str(seed), "--network", network,
                     "--engine", engine,
+                    "--max-iters", str(UE_MAX_ITERS),
                     "--gap-threshold", str(gap_threshold)]
         scenario_desc = "UE baseline (MSA guidance)"
         guidance_csv = os.path.join(staging, "ue_routes.csv")
@@ -2808,14 +2844,19 @@ def parse_args(argv=None):
     ap.add_argument("--ee-agents", type=int, default=0,
                     help="EE agents per level in parametric mode "
                          "(default: 0). Fixed across levels; departures "
-                         "uniform 960-1080.")
+                         "uniform 1020-1080 (peak hour only; the simulation window starts at 1020).")
     ap.add_argument("--warmup-agents", type=int, default=None,
                     help="warmup agents per level in parametric mode, "
                          "overrides --warmup-scale when given.")
-    ap.add_argument("--warmup-scale", type=float, default=1.0,
+    ap.add_argument("--warmup-scale", type=float, default=0.0,
                     help="warmup agents per level = warmup-scale * "
                          "internal agents in parametric mode (default: "
-                         "1.0). Ignored when --warmup-agents is given.")
+                         "0.0 -- warmup is opt-in; the old 1.0 default "
+                         "silently generated as many warmup agents as "
+                         "internal agents, and every warmup agent "
+                         "departs 960-1019, outside the 1020 simulation "
+                         "window unless it is widened). Ignored when "
+                         "--warmup-agents is given.")
     ap.add_argument("--mode", default="test",
                     choices=["test", "calibration"],
                     help="test (default): the full Test 1 battery. "
@@ -3195,9 +3236,22 @@ def main(argv=None):
     for key, job in jobs.items():
         job["network"] = args.network
 
+    def _warmup_for(level):
+        # True when this level actually generates warmup agents
+        # (parametric mode only; pool mode has no warmup injection).
+        if args.agents is not None:
+            return gen_info.get(level, (0, 0, 0))[2] > 0
+        return False
+
     def _overrides_for(level):
         return baltimore_settings_overrides(
-            args.network, scale_factors.get(level, 1.0))
+            args.network, scale_factors.get(level, 1.0),
+            warmup=_warmup_for(level))
+
+    def _window_start_for(level):
+        # Widen the demand window to 960 only when warmup is present;
+        # runs with --warmup-agents 0 keep the 1020 window.
+        return 960 if _warmup_for(level) else None
 
     try:
         for key, job in jobs.items():
@@ -3209,6 +3263,8 @@ def main(argv=None):
                                sample_csv=samples[job["level"]],
                                weights_csv=weights_samples.get(job["level"]),
                                dta_settings_overrides=_overrides_for(
+                                   job["level"]),
+                               demand_window_start=_window_start_for(
                                    job["level"]))
             if job.get("ue_routes_src"):
                 shutil.copy2(job["ue_routes_src"],
@@ -3299,6 +3355,8 @@ def main(argv=None):
                                    sample_csv=samples[job["level"]],
                                    weights_csv=weights_samples.get(job["level"]),
                                    dta_settings_overrides=_overrides_for(
+                                       job["level"]),
+                                   demand_window_start=_window_start_for(
                                        job["level"]))
             except Exception as e:
                 print("ERROR: sandbox setup failed for %s: %s"

@@ -74,6 +74,49 @@ def patch_settings_file(path, overrides):
     return previous
 
 
+def patch_demand_file_list_start(data_dir, start):
+    """Set the demand loading start time in input_demand_file_list.csv.
+
+    Mirrors the converter's patch (build_baltimore_inputs.py): for the
+    row whose file column is "input_agent.csv" (columns: 6 = subtotal
+    flag, 7 = start_time_in_min, 8 = end_time_in_min), set column 7 to
+    `start`. Used when warmup agents are present: the converter writes
+    the window as 1020-1080, but warmup departs 960-1019, so the
+    simulation's demand window must start at 960 or DTALite never loads
+    the warmup agents. Line endings are preserved. Returns the previous
+    start value (string). Raises OSError if the file is missing and
+    ValueError if no input_agent.csv row is found, so a wrong data dir
+    fails loudly instead of silently running with the wrong window.
+    """
+    path = os.path.join(data_dir, "input_demand_file_list.csv")
+    if not os.path.isfile(path):
+        raise OSError("input_demand_file_list.csv not found in %s"
+                      % data_dir)
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        text = f.read()
+    # Split on the file's own newline (not "\n"): splitting a CRLF
+    # file on "\n" would leave a "\r" at the end of every row, and
+    # joining with "\r\n" would then double it to "\r\r\n".
+    newline = "\r\n" if "\r\n" in text else "\n"
+    rows = text.split(newline)
+    previous = None
+    out = []
+    for row in rows:
+        cols = row.split(",")
+        if len(cols) > 8 and cols[2].strip() == "input_agent.csv":
+            previous = cols[7]
+            cols[7] = str(start)
+            row = ",".join(cols)
+        out.append(row)
+    if previous is None:
+        raise ValueError(
+            "no input_agent.csv row in %s; cannot set demand start time"
+            % path)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(newline.join(out))
+    return previous
+
+
 def set_tdmoe_aggregation(data_dir, minutes):
     """Set TDLinkMOE_aggregation_time_interval_in_min in data_dir's
     DTASettings.txt; returns the previous value (string)."""

@@ -106,7 +106,8 @@ AGENT_INPUT = "input_agent.csv"
 # Outputs DTALite refreshes each run; deleted beforehand so a partial/failed
 # run can never be mistaken for fresh results (discipline from scenarios_ue).
 STALE_OUTPUTS = ("output_agent.csv", "output_link.csv",
-                 "output_LinkTDMOE.csv", "Each iteration.csv")
+                 "output_LinkTDMOE.csv", "Each iteration.csv",
+                 "output_LinkMOE.csv")
 
 
 class ReactionError(Exception):
@@ -173,11 +174,21 @@ def read_network_baltimore(csv_path):
     """Link table from Baltimore input_link.csv -> {(from, to): (length, freeflow)}.
 
     freeflow = length / free_speed * 60 minutes (or free_flow_time if present).
+    Mirrors scenarios_ue.load_network_baltimore: rows that do not parse,
+    rows with free_speed = 0 (ZeroDivisionError), and rows with a
+    non-positive free-flow time are skipped and counted, and duplicate
+    (from, to) pairs keep the first row. A non-positive free-flow time
+    must never be stored: link_time would return it and make a route
+    look faster than free-flow.
     """
     import csv as _csv
     if not os.path.isfile(csv_path):
         fail("network csv not found: %s" % csv_path)
     out = {}
+    n_skipped = 0
+    n_unparsable = 0
+    n_nonpositive = 0
+    n_duplicate = 0
     with open(csv_path, newline="", encoding="utf-8-sig") as fh:
         for row in _csv.DictReader(fh):
             try:
@@ -189,10 +200,23 @@ def read_network_baltimore(csv_path):
                     fft = float(fft_raw)
                 else:
                     fft = length / float(row["free_speed"]) * 60.0
-            except (ValueError, TypeError, KeyError):
+            except (ValueError, TypeError, KeyError, ZeroDivisionError):
+                n_skipped += 1
+                n_unparsable += 1
                 continue
-            if (u, v) not in out:
-                out[(u, v)] = (length, fft)
+            if fft <= 0:
+                n_skipped += 1
+                n_nonpositive += 1
+                continue
+            if (u, v) in out:
+                n_skipped += 1
+                n_duplicate += 1
+                continue
+            out[(u, v)] = (length, fft)
+    if n_skipped:
+        print("warning: %d link rows skipped "
+              "(unparsable: %d, free-flow time <= 0: %d, duplicate link: %d)"
+              % (n_skipped, n_unparsable, n_nonpositive, n_duplicate))
     return out
 
 
@@ -389,7 +413,13 @@ def read_choice_set_baltimore(data_dir):
         routes = {}
         for r, nodes in enumerate(choice_dict[(oz, dz)]):
             nodes = [int(n) for n in nodes]
-            if not nodes:
+            # Drop paths with fewer than 2 nodes, matching the UE
+            # loader (scenarios_ue.load_choiceset_baltimore, len >= 2):
+            # a 1-node path has no link to simulate, and keeping it
+            # here while the UE drops it misaligns the route indices
+            # between the two phases -- the tournament would then
+            # consider a zero-length route that looks like the fastest.
+            if len(nodes) < 2:
                 continue
             routes[r] = nodes
             rl_rows.append([float(oz), float(dz), 1.0, float(r),
@@ -551,14 +581,20 @@ def read_agent_observations(data_dir, od_routes):
     n_unmatched = 0
     n_background = 0
     n_oow = 0
+    n_short = 0
     oow_examples = []
     for row in rows[1:]:
         if max(i_dep, i_tt, i_path, i_aid) >= len(row):
-            fail("short row in %s" % path)
+            # Warn and skip (same pattern as the out-of-window
+            # handling below): a single malformed row should not kill
+            # a run after the DTALite phase. Fail only if the share
+            # is large enough to signal a systematic problem.
+            n_short += 1
+            continue
         if is_background_agent(row[i_aid]):
             # Frozen background: its experienced times do not
-            # feed the tournament's observed buckets, and its
-            # 960-1080 departures are outside the 1020-1079
+            # feed the tournament's observed buckets, and warmup
+            # departures (960-1019) are outside the 1020-1079
             # information window by design.
             n_background += 1
             continue
@@ -591,8 +627,17 @@ def read_agent_observations(data_dir, od_routes):
             continue
         buckets.setdefault((key[0], key[1], ts), []).append(tt)
         n_rows += 1
+    if n_short:
+        n_seen = n_rows + n_unmatched + n_oow + n_short
+        print("WARNING: %d short row(s) skipped in %s (fewer fields "
+              "than the header); their observations are excluded, the "
+              "run continues" % (n_short, path))
+        if n_short > max(100, 0.01 * n_seen):
+            fail("%d short row(s) (%.1f%%) in %s; that is too many to "
+                 "be a DTALite quirk, so the run stops here"
+                 % (n_short, 100.0 * n_short / max(1, n_seen), path))
     if n_oow:
-        n_seen = n_rows + n_unmatched + n_oow
+        n_seen = n_rows + n_unmatched + n_oow + n_short
         print("WARNING: %d agent(s) skipped: departure outside the "
               "%d-%d window (e.g. %s); their observations are excluded, "
               "the run continues"
@@ -722,6 +767,18 @@ class AttributeCache:
         self.link_tt_ts = link_tt_ts    # (a, b, ts) -> observed tt
         self.observed = observed        # (od, r, ts) -> (tt_mean, pltt_max)
         self.cache = {}
+        self._warned_missing = set()
+        # Pessimistic fallback for a link missing from both tables:
+        # the free-flow time of the slowest link in the network.
+        # (The UE scores a missing link as infinite time, which is
+        # right for shortest-path but breaks the tournament's
+        # standardized-diff arithmetic here -- inf - finite is inf and
+        # inf - inf is nan -- so a finite, pessimistic value is used
+        # instead. It must never be small: the old 1.0-minute fallback
+        # made a route over a missing link look fast.)
+        _ff = [info[1] for info in link_info.values()
+               if info is not None and np.isfinite(info[1])]
+        self._max_ff = max(_ff) if _ff else 1.0
 
     def link_time(self, a, b, ts):
         tt = self.link_tt_ts.get((a, b, ts))
@@ -730,7 +787,15 @@ class AttributeCache:
         info = self.link_info.get((a, b))
         if info is not None and np.isfinite(info[1]):
             return info[1]
-        return 1.0
+        # Missing from both tables: score the slowest link's free-flow
+        # time (pessimistic, finite) and warn once per link, like the
+        # UE's route_time does for the same case.
+        if (a, b) not in self._warned_missing:
+            self._warned_missing.add((a, b))
+            print("warning: link %s missing from both link-time tables; "
+                  "scoring it at %.2f min (slowest link free-flow time)"
+                  % ((a, b), self._max_ff))
+        return self._max_ff
 
     def get(self, od_idx, r, nodes, ts):
         key = (od_idx, r, ts)
@@ -932,11 +997,15 @@ def run_dtalite(data_dir, exe_override, timeout, engine=None):
 def vehicle_hours(data_dir):
     """Total vehicle-hours from the actual run's output_agent.csv.
 
-    Strict like scenarios_ue.py: any non-numeric travel time is a data
-    problem and fails fast instead of silently undercounting. Guards the
-    ragged-row case (data rows must match the header width) before the
-    pandas read, since DTALite's link/agent CSVs are known to carry
-    trailing commas.
+    Ragged rows are aligned to the header width (trailing empties
+    popped, long rows truncated, short rows padded), mirroring
+    scenarios_ue.read_dtalite_csv: DTALite's CSVs carry trailing
+    commas, and a single ragged row must not fail the run after the
+    DTALite phase. Non-numeric travel times are excluded and
+    reported, not silently undercounted and not a run failure: the
+    same exclude-and-report policy as scenarios_ue.vehicle_hours,
+    so the two phases agree on whether an incomplete trip is an
+    error (it is reported, not hidden and not fatal).
     """
     path = os.path.join(data_dir, AGENT_OUTPUT)
     if not os.path.isfile(path):
@@ -946,12 +1015,17 @@ def vehicle_hours(data_dir):
     if len(rows) < 2:
         fail("no data rows in %s" % path)
     width = len(rows[0])
-    for i, row in enumerate(rows[1:], start=2):
-        if len(row) != width:
-            fail("%s line %d has %d fields, header has %d"
-                 % (path, i, len(row), width))
-    df = pd.read_csv(path)
-    df.columns = df.columns.str.strip()
+    data = []
+    for row in rows[1:]:
+        row = list(row)
+        while len(row) > width and row[-1].strip() == "":
+            row.pop()
+        if len(row) > width:
+            row = row[:width]
+        while len(row) < width:
+            row.append("")
+        data.append(row)
+    df = pd.DataFrame(data, columns=[c.strip() for c in rows[0]])
     if "travel_time_in_min" not in df.columns:
         fail("column 'travel_time_in_min' missing from %s" % path)
     if "agent_id" not in df.columns:
@@ -966,9 +1040,12 @@ def vehicle_hours(data_dir):
                             errors="coerce")
     n_bad = int(minutes.isna().sum())
     if n_bad:
-        fail("%d non-numeric travel times in %s" % (n_bad, path))
-    total_min = float(minutes.sum())
-    n = int(internal.sum())
+        print("WARNING: %d internal agent(s) have a non-numeric travel "
+              "time in %s (incomplete trips); they are excluded from "
+              "vehicle-hours" % (n_bad, path))
+    valid = minutes.dropna()
+    total_min = float(valid.sum())
+    n = int(valid.shape[0])
     per_agent = total_min / n if n else 0.0
     return total_min / 60.0, per_agent, n, n_wu_c, n_ee_c
 
@@ -1112,8 +1189,8 @@ def main(argv=None):
     for aid in sorted(agent_ods):
         if is_background_agent(aid):
             # Frozen background: no tournament and no
-            # departure-window check (warmup/EE depart
-            # 960-1080, outside 1020-1079). Keep the template
+            # departure-window check (warmup departs 960-1019,
+            # outside 1020-1079). Keep the template
             # path; the reaction DTALite run still simulates
             # the agent on it.
             nodes = parse_nodes(template_paths[aid])
