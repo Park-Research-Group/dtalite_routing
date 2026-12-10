@@ -296,9 +296,15 @@ def _generate_group(rng, units, shares, n, choice, dep_minutes, dep_shares,
         for uniform EE departures over `window`.
     id_base: agent IDs are id_base + 1 .. id_base + n (0 for internal,
         so internal IDs are 1..N).
-    use_unit_nodes: when True (EE), the agent's from/to node IDs come
-        from the unit's node pair, not from the chosen path. When
-        False (internal/warmup), they come from the path.
+    use_unit_nodes: when True, the agent's from/to node IDs come
+        from the unit's node pair, not from the chosen path. This must
+        stay False: DTALite requires an agent's from/to nodes to match
+        its path's first/last nodes, and the EE choice set for one
+        (oz, dz) unions paths from several crossings, so a sampled
+        path may start/end at a different crossing than the unit's
+        nodes. Using the unit nodes made DTALite reject the agent
+        file at load (Test 2 failed in ~1 min at the first DTALite
+        call). Path endpoints are always used now.
     window: (lo, hi) for uniform EE departures; ignored when a profile
         is given.
 
@@ -428,7 +434,7 @@ def generate_agents(data_dir, dist_dir, n_internal, n_ee, n_warmup,
         shares = [s for *_, s in dist]
         rows, prefs = _generate_group(
             rng, units, shares, n_ee, choice, None, None,
-            id_base=EE_ID_BASE, use_unit_nodes=True, window=EE_WINDOW)
+            id_base=EE_ID_BASE, use_unit_nodes=False, window=EE_WINDOW)
         all_rows.extend(rows)
         all_prefs.extend(prefs)
         stats["ee"] = {"n": n_ee, "ods_kept": len(dist),
