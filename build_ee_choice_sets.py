@@ -100,6 +100,7 @@ def load_links(path):
     link_cost = {}
     n_links = 0
     n_skipped = 0
+    skip_reasons = {"bad_id_or_nodes": 0, "bad_length": 0, "bad_cost": 0}
     with open(path, "r", newline="", encoding="utf-8-sig") as fh:
         rows = csv.DictReader(fh)
         need = ["link_id", "from_node_id", "to_node_id", "length"]
@@ -114,9 +115,11 @@ def load_links(path):
             length = _f(row.get("length"))
             if lid is None or u is None or v is None or u == v:
                 n_skipped += 1
+                skip_reasons["bad_id_or_nodes"] += 1
                 continue
             if length is None or length <= 0:
                 n_skipped += 1
+                skip_reasons["bad_length"] += 1
                 continue
             speed = _f(row.get("free_speed"))
             if speed is None or speed <= 0:
@@ -125,10 +128,11 @@ def load_links(path):
             cost = length / speed
             if not (cost > 0) or not math.isfinite(cost):
                 n_skipped += 1
+                skip_reasons["bad_cost"] += 1
                 continue
             adj[u].append((v, cost, lid))
             link_cost[lid] = cost
-    return adj, link_cost, n_links, n_skipped
+    return adj, link_cost, n_links, n_skipped, skip_reasons
 
 
 def load_nodes(path):
@@ -291,9 +295,13 @@ def build_ee_choices(adj, link_cost, pairs, k):
                     chosen[tn].append((nodes, lids))
         # Union into the zone-pair choice set. Several crossings can
         # share one (oz, dz); union their paths and dedupe identical
-        # node sequences.
+        # node sequences. A zone pair is only added if at least one
+        # path was found (an empty entry would fail merge verification
+        # and would be dropped by the agent generator anyway).
         for (tz, tn, fz) in dests:
             key = (fz, tz)
+            if not chosen[tn]:
+                continue
             paths = ee_choice.setdefault(key, [])
             seen = {tuple(p) for p in paths}
             for (nodes, _lids) in chosen[tn]:
@@ -360,20 +368,53 @@ def main(argv=None):
         fail("choice_sets.pkl not found: %s" % cs_path)
 
     log("loading network from %s ..." % link_path)
-    adj, link_cost, n_links, n_skipped = load_links(link_path)
-    log("links: %d rows, %d usable directed edges, %d skipped"
-        % (n_links, sum(len(v) for v in adj.values()), n_skipped))
+    adj, link_cost, n_links, n_skipped, skip_reasons = load_links(link_path)
+    log("links: %d rows, %d usable directed edges, %d skipped %s"
+        % (n_links, sum(len(v) for v in adj.values()), n_skipped,
+           skip_reasons))
     nodes = load_nodes(node_path)
     if nodes:
         log("nodes: %d in %s" % (len(nodes), node_path))
 
     pairs = load_ee_pairs(args.pairs)
-    log("EE pairs: %d undirected rows" % len(pairs))
-    # Validate that every EE endpoint node is in the network.
+    n_undirected = len(pairs)
+    # Expand each undirected pair into BOTH directed pairs: the EE
+    # distribution has 158 directed rows (both directions per pair), so
+    # the choice set needs paths in both directions. (v1 only generated
+    # the single direction listed in the CSV, which left the reverse
+    # directions without a choice set.)
+    directed = []
+    for (fz, fn, tz, tn) in pairs:
+        directed.append((fz, fn, tz, tn))
+        directed.append((tz, tn, fz, fn))
+    pairs = directed
+    log("EE pairs: %d undirected rows -> %d directed pairs"
+        % (n_undirected, len(pairs)))
+    # Validate that every EE endpoint node is in the network, and
+    # report how many outgoing / incoming links each one has. An origin
+    # with no outgoing links cannot start a path (Dijkstra finds
+    # nothing), which is the usual cause of "0 path(s)" -- typically
+    # the picked endpoint node is on the outbound carriageway, so it
+    # can only receive traffic, not send it into the network.
     net_nodes = set(adj.keys())
+    in_count = defaultdict(int)
     for v_list in adj.values():
         for (v, _c, _l) in v_list:
             net_nodes.add(v)
+            in_count[v] += 1
+    out_count = {u: len(v_list) for u, v_list in adj.items()}
+    endpoints = sorted({n for (_fz, fn, _tz, tn) in pairs
+                        for n in (fn, tn)})
+    for n in endpoints:
+        o = out_count.get(n, 0)
+        i = in_count.get(n, 0)
+        flag = ""
+        if o == 0:
+            flag = "  <-- NO OUTGOING LINKS (cannot be a path origin)"
+        elif i == 0:
+            flag = "  <-- no incoming links (cannot be a path destination)"
+        log("endpoint node %d: %d outgoing, %d incoming links%s"
+            % (n, o, i, flag))
     missing = sorted({n for (_fz, fn, _tz, tn) in pairs for n in (fn, tn)
                       if n not in net_nodes})
     if missing:

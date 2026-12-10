@@ -550,6 +550,8 @@ def read_agent_observations(data_dir, od_routes):
     n_rows = 0
     n_unmatched = 0
     n_background = 0
+    n_oow = 0
+    oow_examples = []
     for row in rows[1:]:
         if max(i_dep, i_tt, i_path, i_aid) >= len(row):
             fail("short row in %s" % path)
@@ -571,8 +573,17 @@ def read_agent_observations(data_dir, od_routes):
         win_lo = netconfig.TIME_START
         win_hi = win_lo + netconfig.N_PERIODS - 1
         if ts < win_lo or ts > win_hi:
-            fail("departure %.2f min in %s outside the %d-%d window"
-                 % (dep, path, win_lo, win_hi))
+            # Warn and skip (do not fail): a few out-of-window agents
+            # (e.g. a departure DTALite rounded up to the window's
+            # exclusive upper bound) should not kill a run after the
+            # DTALite phase. Their observations are excluded and the
+            # run continues. Only fail if the share is large enough
+            # to signal a systematic problem (wrong departure window
+            # or agent file), not a boundary artifact.
+            n_oow += 1
+            if len(oow_examples) < 5:
+                oow_examples.append(dep)
+            continue
         nodes = parse_nodes(row[i_path])
         key = path_lookup.get(normalize_path(nodes)) if nodes else None
         if key is None:
@@ -580,6 +591,19 @@ def read_agent_observations(data_dir, od_routes):
             continue
         buckets.setdefault((key[0], key[1], ts), []).append(tt)
         n_rows += 1
+    if n_oow:
+        n_seen = n_rows + n_unmatched + n_oow
+        print("WARNING: %d agent(s) skipped: departure outside the "
+              "%d-%d window (e.g. %s); their observations are excluded, "
+              "the run continues"
+              % (n_oow, win_lo, win_hi,
+                 ", ".join("%.2f" % d for d in oow_examples)))
+        if n_oow > max(100, 0.01 * n_seen):
+            fail("%d agent(s) (%.1f%%) outside the %d-%d window in %s; "
+                 "that is too many to be a boundary artifact, so the "
+                 "run stops here"
+                 % (n_oow, 100.0 * n_oow / max(1, n_seen),
+                    win_lo, win_hi, path))
     if not buckets:
         fail("no usable agent observations in %s" % path)
     observed = {k: (float(np.mean(v)), float(np.max(v)))
