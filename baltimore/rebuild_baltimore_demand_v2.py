@@ -183,6 +183,9 @@ def main(argv=None):
                     help="write into a non-empty output folder")
     ap.add_argument("--allow-zero-pairs", action="store_true",
                     help="accept OD pairs with no choice-set path")
+    ap.add_argument("--endpoint-sample-cap", type=int, default=100,
+                    help="sampled real trip ends per zone pair "
+                         "(default 100)")
     ap.add_argument("--endpoint-max-distinct-per-pair", type=int,
                     default=5,
                     help="max distinct routes per connector pair "
@@ -232,7 +235,8 @@ def main(argv=None):
         args.trips_dir,
         os.path.join(args.network_dir, "input_node.csv"),
         crossings, directed, dirs["demand"], dirs["audit"],
-        ee_directed=True, halbert_gate=args.halbert_gate)
+        ee_directed=True, halbert_gate=args.halbert_gate,
+        endpoint_sample_cap=args.endpoint_sample_cap)
     legs = summary["legs"]
     written = summary["written"]
     log("demand legs: peak II %d, peak EI/IE %d, peak EE(data) %d, "
