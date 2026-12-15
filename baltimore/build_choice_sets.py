@@ -26,10 +26,12 @@ one, unchanged in semantics:
 
 What is new is only which origin/destination node pairs get asked for.
 Every request is a task: (category, from_zone, to_zone, from_node,
-to_node). Internal pairs run centroid to centroid, EI pairs run
-crossing entry node to centroid, IE centroid to crossing exit node,
-EE entry to exit, and intrazonal pairs run between representative
-real trip-end nodes inside the zone. Because the runner keys choice
+to_node). Internal pairs run centroid to centroid (or between
+distributed real-endpoint connectors when endpoint_samples.csv is
+present; see below), EI pairs run crossing entry node to centroid
+(or to a distributed internal connector), IE the mirror, EE entry
+to exit, and intrazonal pairs run between representative real
+trip-end nodes inside the zone. Because the runner keys choice
 sets by zone pair and takes each agent's from/to nodes from the
 sampled path's endpoints (agent_generation.py, msa.py, msa_ue.py,
 preference_reaction.py all do this), diagonal (z, z) entries and
@@ -75,6 +77,48 @@ optional on its own, at least one must yield tasks):
       start (outgoing links) resp. end (incoming links) a path,
       within --snap-max-mi. Pairs whose endpoints snap to the same
       node are reported as zero-path, not faked.
+  endpoint_samples.csv  (optional; absent = centroid loading,
+      exactly as before distributed endpoints existed)
+      category, from_zone_id, to_zone_id, from_node_id, to_node_id,
+      from_lon, from_lat, to_lon, to_lat, weight
+      Real trip-end coordinates per distribution pair, so interzonal
+      trips do not all load at one centroid node. category is
+      internal, warmup, ei_ie, or ei_ie_warmup. internal/warmup rows
+      carry both trip ends as lon/lat (node ids blank, oz != dz);
+      ei_ie/ei_ie_warmup rows carry the distribution row's zone and
+      node ids (crossing node on the external end, centroid on the
+      internal end) with lon/lat only on the internal end. weight
+      sums per pair to the leg count. Samples are matched to
+      distribution pairs by (oz, dz, from_node, to_node) identity
+      across categories, because the rebuild folds EI/IE rows into
+      the internal/warmup distributions while their samples keep the
+      ei_ie category.
+
+Distributed endpoints: the runner picks a path uniformly at random
+from the (oz, dz) list and takes the agent's endpoints from that
+path, so endpoint frequency is encoded as path multiplicity in the
+list (duplicates are intentional and bypass the union dedupe).
+Sample ends snap direction-aware (origin needs outgoing links, dest
+incoming) to the nearest usable node within --snap-max-mi (1.0 mi);
+snap failures drop the sample's weight and are counted. Per
+zone-direction, the top --connectors-per-zone (8) snapped nodes by
+weight become that zone's connectors and every other snapped node
+maps to its nearest selected connector, which bounds the distinct
+origin nodes the Dijkstra grouping sees. Per (category, oz, dz,
+crossing identity) the top --endpoint-connector-pairs (5) connector
+pairs by weight share --endpoint-slots (20) list slots in proportion
+to weight (largest remainder, at least one slot each); each pair
+generates up to that many distinct penalty-alternate paths and any
+remaining slots duplicate its best path. Slot lists concatenate
+across categories sharing a key, so an internal+warmup key carries
+both mixes and peak and warmup agents draw from the combined list
+(an approximation: the endpoint mix is shared between periods).
+Distribution pairs with no usable samples fall back to the centroid
+task (k paths, repair/retry unchanged); if every connector pair for
+a pair fails to find a path, it likewise falls back to a centroid
+task with retry. A pair counts as zero-path only when it ends with
+no paths at all. EE and intrazonal handling is unchanged, and
+--max-paths-per-key caps only non-endpoint paths, never slot lists.
 
 Zone centroids come from input_node.csv (the node whose zone_id is
 the zone; exactly one per zone is expected) unless --centroids points
@@ -89,9 +133,13 @@ both directions (2026-12-15 real-data run: destination zones 125 and
 For internal/warmup/EI/IE tasks, a centroid that cannot start (resp.
 end) a path is replaced by the nearest node that can, within
 --centroid-repair-max-mi (default 2.0 mi; beyond that the centroid is
-left alone and flagged). Pairs still pathless after that get up to
-three retries with the next-nearest substitute for their centroid
-endpoint. Healthy centroids are never changed, EE crossing nodes are
+left alone and flagged). Pairs still pathless after that are retried
+with next-nearest substitutes for their centroid endpoints:
+destination first, then origin and destination alternating, each
+capped at five candidates per task (origin advancement covers an
+origin centroid trapped in a directed component that reaches some
+destinations but not others). Healthy centroids are never changed,
+EE crossing nodes are
 never substituted here (that is find_ee_counterparts.py's job), and
 every substitution is recorded in audit/centroid_substitutions.csv
 and in the coverage report.
@@ -143,6 +191,15 @@ DEFAULT_K = 5
 # Centroid connector repair: substitutes must lie within this many
 # miles of the centroid they replace (see module docstring).
 CENTROID_REPAIR_MAX_MI = 2.0
+# Zero-path retry: destination substitutes advance first (the
+# unreachable-destination pattern), then origin and destination
+# alternate, each capped per task. Origin advancement matters when
+# the origin centroid sits in a directed component that reaches
+# some destinations but not others (zone 139, 2026-12-15 run: all
+# 334 remaining internal zero pairs shared from_zone 139).
+RETRY_MAX_ROUNDS = 12
+RETRY_MAX_ORIGIN_CANDIDATES = 5
+RETRY_MAX_DEST_CANDIDATES = 5
 
 # Same default speeds as build_ee_choice_sets.py (mph by link type,
 # used when free_speed is missing or unusable).
@@ -166,6 +223,30 @@ FALLBACK_SPEED = 25.0
 # EE last, as in the old internal-then-EE merge.
 CATEGORY_ORDER = {"internal": 0, "ei_ie": 1, "intrazonal": 2,
                   "warmup": 3, "ee": 4}
+
+# Distributed endpoints (endpoint_samples.csv). Sample categories map
+# to the distribution category whose agents draw from their slots;
+# ei_ie_warmup agents are warmup agents. A distribution category is
+# "served" by its own sample categories (folded EI/IE rows sit in the
+# internal/warmup distributions but keep ei_ie samples).
+SAMPLE_CATEGORY_ORDER = {"internal": 0, "ei_ie": 1, "warmup": 3,
+                         "ei_ie_warmup": 3}
+SAMPLE_TO_CATEGORY = {"internal": "internal", "warmup": "warmup",
+                      "ei_ie": "ei_ie", "ei_ie_warmup": "warmup"}
+CATEGORY_SAMPLES = {"internal": {"internal", "ei_ie"},
+                    "warmup": {"warmup", "ei_ie_warmup"},
+                    "ei_ie": {"ei_ie"}}
+ENDPOINT_CATEGORIES = ("internal", "warmup", "ei_ie")
+CONNECTORS_PER_ZONE = 8
+ENDPOINT_SLOTS = 20
+ENDPOINT_CONNECTOR_PAIRS = 5
+# Endpoint mode only: stop penalty rounds for an origin after this
+# many consecutive rounds accept no new path for any remaining
+# destination. Without it, an origin whose destinations ask for up
+# to 20 distinct paths runs every round to the cap even when the
+# overlap rule has long stopped accepting alternates. Centroid-only
+# builds keep the original round behaviour exactly.
+ENDPOINT_STAGNATION_ROUNDS = 3
 
 
 def log(msg):
@@ -399,20 +480,26 @@ def dijkstra(adj, penalized, origin, targets):
     heap = [(0.0, origin)]
     remaining = set(targets)
     remaining.discard(origin)
+    adj_get = adj.get
+    penalized_get = penalized.get
+    dist_get = dist.get
+    heappop = heapq.heappop
+    heappush = heapq.heappush
+    inf = math.inf
     while heap and remaining:
-        d, u = heapq.heappop(heap)
-        if d > dist.get(u, math.inf):
+        d, u = heappop(heap)
+        if d > dist_get(u, inf):
             continue
         if u in remaining:
             remaining.discard(u)
             if not remaining:
                 break
-        for v, base, lid in adj.get(u, ()):
-            nd = d + penalized.get(lid, base)
-            if nd < dist.get(v, math.inf):
+        for v, base, lid in adj_get(u, ()):
+            nd = d + penalized_get(lid, base)
+            if nd < dist_get(v, inf):
                 dist[v] = nd
                 parent[v] = (u, lid)
-                heapq.heappush(heap, (nd, v))
+                heappush(heap, (nd, v))
     return dist, parent
 
 
@@ -453,19 +540,26 @@ def _penalize(penalized, base_cost, lids):
             penalized[lid] = base_cost[lid] * PENALTY
 
 
-def paths_from_origin(adj, link_cost, origin, dest_targets, max_rounds):
+def paths_from_origin(adj, link_cost, origin, dest_targets, max_rounds,
+                      stagnation_limit=None):
     """Diverse paths from one origin node to several destinations.
 
     dest_targets: {dest_node: k_target}. Returns
-    ({dest_node: [(nodes, lids), ...]}, n_dijkstra_runs). This is
+    ({dest_node: [[nodes], ...]}, n_dijkstra_runs); link ids are
+    only needed for the overlap rule and stay local, which also
+    keeps worker results small. This is
     build_ee_choices' per-origin loop, generalized so different
     destinations can ask for different counts (intrazonal endpoint
-    pairs ask for 1 by default, everything else for k).
+    pairs ask for 1 by default, endpoint connector pairs for their
+    slot count, everything else for k). stagnation_limit (endpoint
+    mode only) stops after that many consecutive rounds accept no
+    new path; None keeps the original behaviour.
     """
     chosen = {tn: [] for tn in dest_targets}
     chosen_sets = {tn: [] for tn in dest_targets}
     penalized = {}
     runs = 0
+    stagnant = 0
     for _round in range(max_rounds):
         need = [tn for tn in dest_targets
                 if len(chosen[tn]) < dest_targets[tn] and tn != origin]
@@ -474,20 +568,27 @@ def paths_from_origin(adj, link_cost, origin, dest_targets, max_rounds):
         runs += 1
         _dist, parent = dijkstra(adj, penalized, origin, need)
         progressed = False
+        accepted = 0
         round_lids = set()
         for tn in need:
             nodes, lids = reconstruct(parent, origin, tn)
             if nodes is None:
                 continue
             progressed = True
-            if all(overlap_frac(lids, old) <= MAX_OVERLAP
+            cand = set(lids)
+            if all(len(cand & old) <= MAX_OVERLAP * len(lids)
                    for old in chosen_sets[tn]):
                 chosen[tn].append((nodes, lids))
-                chosen_sets[tn].append(set(lids))
+                chosen_sets[tn].append(cand)
+                accepted += 1
             round_lids.update(lids)
         _penalize(penalized, link_cost, sorted(round_lids))
         if not progressed:
             break
+        if stagnation_limit:
+            stagnant = stagnant + 1 if accepted == 0 else 0
+            if stagnant >= stagnation_limit:
+                break
     # Guarantee at least one path per reachable destination.
     for tn in dest_targets:
         if not chosen[tn] and tn != origin:
@@ -496,24 +597,26 @@ def paths_from_origin(adj, link_cost, origin, dest_targets, max_rounds):
             nodes, lids = reconstruct(parent, origin, tn)
             if nodes is not None:
                 chosen[tn].append((nodes, lids))
-    return chosen, runs
+    return ({tn: [nodes for (nodes, _lids) in paths]
+             for tn, paths in chosen.items()}, runs)
 
 
 # Worker state for --workers > 1 (set once per process).
 _WORKER = {}
 
 
-def _worker_init(adj, link_cost, max_rounds):
+def _worker_init(adj, link_cost, max_rounds, stagnation_limit=None):
     _WORKER["adj"] = adj
     _WORKER["link_cost"] = link_cost
     _WORKER["max_rounds"] = max_rounds
+    _WORKER["stagnation_limit"] = stagnation_limit
 
 
 def _worker_run(job):
     origin, dest_targets = job
     chosen, runs = paths_from_origin(
         _WORKER["adj"], _WORKER["link_cost"], origin, dest_targets,
-        _WORKER["max_rounds"])
+        _WORKER["max_rounds"], _WORKER.get("stagnation_limit"))
     return origin, chosen, runs
 
 
@@ -527,24 +630,92 @@ class Task(object):
     categories is a set because the same node pair can be asked for
     by two categories (warmup duplicating internal, say); it is
     computed once and credited to both in the coverage report.
-    k_target is how many paths this task wants before the union.
+    k_target is how many distinct paths this task wants before the
+    union. kind is "centroid" (distribution pair loaded at its
+    centroid/crossing identity nodes), "endpoint" (one connector
+    pair of a distributed-endpoint group; slots is its list
+    multiplicity, k_target the distinct paths to generate for it),
+    "ee", "intrazonal", or "extra" (--pairs-csv). paths holds the
+    distinct paths found for this task, filled in by the build.
     """
 
     __slots__ = ("oz", "dz", "from_node", "to_node", "categories",
-                 "k_target", "n_paths", "zero_reason")
+                 "k_target", "n_paths", "zero_reason", "kind",
+                 "slots", "group_category", "paths")
 
-    def __init__(self, oz, dz, from_node, to_node, category, k_target):
+    def __init__(self, oz, dz, from_node, to_node, category, k_target,
+                 kind="centroid", slots=0, group_category=None):
         self.oz = oz
         self.dz = dz
         self.from_node = from_node
         self.to_node = to_node
-        self.categories = {category}
+        self.categories = ({category} if isinstance(category, str)
+                           else set(category))
         self.k_target = k_target
+        self.n_paths = 0
+        self.zero_reason = ""
+        self.kind = kind
+        self.slots = slots
+        self.group_category = group_category
+        self.paths = []
+
+    def key(self):
+        return (self.oz, self.dz, self.from_node, self.to_node)
+
+
+class PairRecord(object):
+    """One requested distribution pair, by node identity.
+
+    Keyed by (oz, dz, from_node, to_node) after centroid repair, so
+    a folded EI/IE row (internal category, crossing/centroid nodes)
+    and the same row in ei_ie_od_distribution.csv are one record
+    with both categories, and endpoint samples match it by identity
+    whatever their category. Coverage counts records, not tasks: a
+    record is covered when any of its tasks produced paths (slot
+    lists, centroid fallback, EE, intrazonal), zero only when none
+    did. groups maps a sample category to its selected connector
+    pairs [(from_node, to_node, slots, weight), ...].
+    """
+
+    __slots__ = ("oz", "dz", "from_node", "to_node", "categories",
+                 "shares", "eligible", "groups", "tasks", "fallback",
+                 "fallback_reason", "endpoint_fallback", "n_paths",
+                 "zero_reason")
+
+    def __init__(self, oz, dz, from_node, to_node):
+        self.oz = oz
+        self.dz = dz
+        self.from_node = from_node
+        self.to_node = to_node
+        self.categories = set()
+        self.shares = {}
+        self.eligible = False   # internal/warmup/ei_ie distribution
+        self.groups = {}
+        self.tasks = []
+        self.fallback = False
+        self.fallback_reason = ""
+        self.endpoint_fallback = False
         self.n_paths = 0
         self.zero_reason = ""
 
     def key(self):
         return (self.oz, self.dz, self.from_node, self.to_node)
+
+    def refresh_paths(self):
+        """Recompute contributed path count from associated tasks.
+        Endpoint groups contribute their slots (duplicate fill makes
+        a successful connector task contribute exactly its slots);
+        other tasks contribute their distinct paths. Without groups
+        the count is the best task's, as when one merged task served
+        every category asking for this identity."""
+        slot_paths = sum(t.slots for t in self.tasks
+                         if t.kind == "endpoint" and t.n_paths > 0)
+        other = [t.n_paths for t in self.tasks if t.kind != "endpoint"]
+        if self.groups:
+            self.n_paths = slot_paths + sum(other)
+        else:
+            self.n_paths = max(other) if other else 0
+        return self.n_paths
 
 
 def _read_rows(path):
@@ -565,10 +736,14 @@ def _node_pair(row):
 
 
 class TaskCollector(object):
-    """Collects tasks plus the pairs that cannot even be attempted
-    (missing centroid, diagonal without endpoints, unsnappable
-    coordinates). Those are kept as zero-path records so the
-    coverage report lists them instead of dropping them silently."""
+    """Collects pair records, tasks, and the pairs that cannot even
+    be attempted (missing centroid, diagonal without endpoints,
+    unsnappable coordinates). Those are kept as zero-path records so
+    the coverage report lists them instead of dropping them
+    silently. Internal/warmup/EI-IE distribution pairs become pair
+    records first; whether they get endpoint connector tasks or a
+    centroid task is decided once endpoint_samples.csv (if any) has
+    been read, in finish_endpoint_pairs()."""
 
     def __init__(self, centroids, k, origin_nodes=None,
                  dest_nodes=None):
@@ -580,30 +755,65 @@ class TaskCollector(object):
         self.origin_nodes = origin_nodes or {}
         self.dest_nodes = dest_nodes or {}
         self.k = k
-        self.tasks = {}          # key -> Task
+        self.tasks = []          # every Task, in creation order
+        self.pairs = {}          # identity key -> PairRecord
         self.zero = []           # dicts: category, oz, dz, nodes, reason
         self.notes = []
+        # Sum of distribution shares per category (rows with a
+        # positive share), the denominator for fallback demand share.
+        self.category_share_total = defaultdict(float)
+        self.endpoint_stats = {"present": False}
 
-    def add(self, category, oz, dz, from_node, to_node, k_target=None):
+    def pair_record(self, oz, dz, from_node, to_node):
+        key = (oz, dz, from_node, to_node)
+        record = self.pairs.get(key)
+        if record is None:
+            record = PairRecord(oz, dz, from_node, to_node)
+            self.pairs[key] = record
+        return record
+
+    def add_task(self, oz, dz, from_node, to_node, categories,
+                 k_target=None, kind="centroid", slots=0,
+                 group_category=None, record=None):
         if k_target is None:
             k_target = self.k
-        key = (oz, dz, from_node, to_node)
-        task = self.tasks.get(key)
-        if task is None:
-            task = Task(oz, dz, from_node, to_node, category, k_target)
-            self.tasks[key] = task
-        else:
-            task.categories.add(category)
-            task.k_target = max(task.k_target, k_target)
+        task = Task(oz, dz, from_node, to_node, categories, k_target,
+                    kind=kind, slots=slots,
+                    group_category=group_category)
+        self.tasks.append(task)
+        if record is not None:
+            record.tasks.append(task)
         return task
+
+    def add(self, category, oz, dz, from_node, to_node, k_target=None,
+            kind="centroid", record=None):
+        return self.add_task(oz, dz, from_node, to_node, category,
+                             k_target=k_target, kind=kind,
+                             record=record)
+
+    def repaired_identity(self, oz, dz, from_node, to_node):
+        """Apply centroid connector repair to identity nodes exactly
+        as add_distribution does, so endpoint samples written with
+        the raw centroid node match the repaired distribution pair."""
+        if from_node is not None and from_node == self.centroids.get(oz):
+            from_node = self.origin_nodes.get(oz, from_node)
+        if to_node is not None and to_node == self.centroids.get(dz):
+            to_node = self.dest_nodes.get(dz, to_node)
+        return from_node, to_node
 
     def add_zero(self, category, oz, dz, from_node, to_node, reason):
         self.zero.append({"category": category, "from_zone": oz,
                           "to_zone": dz, "from_node": from_node,
                           "to_node": to_node, "reason": reason})
 
-    def add_distribution(self, path, category, nodes_required):
-        """Read one OD distribution CSV into tasks. Returns row count."""
+    def add_distribution(self, path, category, nodes_required,
+                         endpoint_eligible=False):
+        """Read one OD distribution CSV into pair records. Returns
+        row count. Endpoint-eligible pairs (internal/warmup/ei_ie)
+        get no task yet: finish_endpoint_pairs() gives them endpoint
+        connector tasks or a centroid fallback task once the endpoint
+        samples are known. EE and generic pairs get their task here,
+        as before."""
         rows = _read_rows(path)
         kept = 0
         for row in rows:
@@ -615,6 +825,8 @@ class TaskCollector(object):
                 self.add_zero(category, oz, dz, None, None,
                               "unparseable zone ids")
                 continue
+            if share is not None:
+                self.category_share_total[category] += share
             fn, tn = _node_pair(row)
             explicit_fn, explicit_tn = fn, tn
             if fn is None and not nodes_required:
@@ -625,10 +837,7 @@ class TaskCollector(object):
                 # Centroid connector repair. EE endpoints are
                 # crossing nodes chosen by find_ee_counterparts.py
                 # and are never substituted here.
-                if fn is not None and fn == self.centroids.get(oz):
-                    fn = self.origin_nodes.get(oz, fn)
-                if tn is not None and tn == self.centroids.get(dz):
-                    tn = self.dest_nodes.get(dz, tn)
+                fn, tn = self.repaired_identity(oz, dz, fn, tn)
             if fn is None or tn is None:
                 if oz == dz and not nodes_required:
                     reason = ("intrazonal pair without endpoint nodes; "
@@ -656,15 +865,73 @@ class TaskCollector(object):
                 self.add_zero(category, oz, dz, fn, tn,
                               "origin and destination are the same node")
                 continue
-            self.add(category, oz, dz, fn, tn)
+            record = self.pair_record(oz, dz, fn, tn)
+            record.categories.add(category)
+            if share is not None:
+                record.shares[category] = (
+                    record.shares.get(category, 0.0) + share)
+            if endpoint_eligible:
+                record.eligible = True
+            elif category == "ee":
+                self.add(category, oz, dz, fn, tn, kind="ee",
+                         record=record)
+            else:
+                self.add(category, oz, dz, fn, tn, kind="extra",
+                         record=record)
             kept += 1
-        self.notes.append("%s: %d rows, %d tasks from %s"
+        self.notes.append("%s: %d rows, %d pairs from %s"
                           % (category, len(rows), kept,
                              os.path.basename(path)))
         return len(rows)
 
+    def finish_endpoint_pairs(self, attempted_identities=(),
+                              endpoint_present=False):
+        """Give every eligible pair record its tasks: endpoint
+        connector tasks were already created from its groups by
+        add_endpoint_samples(); a record with no usable group gets
+        the centroid task (k paths, repair already in its identity
+        nodes, retry later), exactly the pre-endpoint behaviour.
+        Fallback counts/shares are recorded per category only when
+        an endpoint file was present; without one every pair is a
+        centroid pair by design, not a fallback."""
+        stats = self.endpoint_stats
+        fallback_counts = Counter()
+        fallback_shares = defaultdict(float)
+        shared_counts = Counter()
+        for record in self.pairs.values():
+            if not record.eligible:
+                continue
+            cats = [c for c in record.categories
+                    if c in ENDPOINT_CATEGORIES]
+            if record.groups:
+                for cat in cats:
+                    if not (CATEGORY_SAMPLES[cat] & set(record.groups)):
+                        # Served only by another period's samples
+                        # sharing this identity/key (internal samples
+                        # covering a warmup pair, say).
+                        shared_counts[cat] += 1
+                continue
+            record.fallback = endpoint_present
+            if record.key() in attempted_identities:
+                record.fallback_reason = (
+                    "endpoint samples present but none usable "
+                    "(snap failure or invalid rows)")
+            else:
+                record.fallback_reason = "no endpoint samples"
+            if endpoint_present:
+                for cat in cats:
+                    fallback_counts[cat] += 1
+                    fallback_shares[cat] += record.shares.get(cat, 0.0)
+            self.add_task(record.oz, record.dz, record.from_node,
+                          record.to_node, cats, kind="centroid",
+                          record=record)
+        stats["fallback_counts"] = dict(fallback_counts)
+        stats["fallback_shares"] = dict(fallback_shares)
+        stats["shared_sample_counts"] = dict(shared_counts)
 
-def snap_nodes(coords, adj, points, need_outgoing, max_mi):
+
+def snap_nodes(coords, adj, points, need_outgoing, max_mi,
+               cell=0.02):
     """Snap (lon, lat) points to the nearest usable network node.
 
     Usable means the node can start a path (has outgoing links) when
@@ -677,7 +944,11 @@ def snap_nodes(coords, adj, points, need_outgoing, max_mi):
         for (v, _c, _l) in nbrs:
             in_nodes.add(v)
     usable = set(adj) if need_outgoing else in_nodes
-    cell = 0.02  # degrees, ~1.4 mi of latitude
+    # cell is in degrees (~1.4 mi of latitude at the default 0.02).
+    # Endpoint snapping passes a finer cell: the nearest usable node
+    # is usually a few hundred feet away, so scanning a whole
+    # 1.4-mile cell per trip end would dominate the build. Only
+    # exact-distance ties can resolve differently.
     grid = defaultdict(list)
     for nid, (lon, lat) in coords.items():
         if nid in usable:
@@ -780,8 +1051,11 @@ def add_intrazonal_samples(collector, path, coords, adj,
                     "intrazonal", zid, zid, fn, tn,
                     "both endpoints are the same node")
             else:
+                record = collector.pair_record(zid, zid, fn, tn)
+                record.categories.add("intrazonal")
                 collector.add("intrazonal", zid, zid, fn, tn,
-                              k_target=paths_per_pair)
+                              k_target=paths_per_pair,
+                              kind="intrazonal", record=record)
                 n_kept += 1
         dropped = len(resolved) - min(len(resolved), endpoint_pairs)
         if dropped > 0:
@@ -795,16 +1069,302 @@ def add_intrazonal_samples(collector, path, coords, adj,
     return len(rows)
 
 
+def _allocate_slots(pair_weights, slots):
+    """Split slots across connector pairs in proportion to weight
+    (largest remainder), at least one slot per pair. pair_weights is
+    [(from_node, to_node, weight), ...] already ranked; returns a
+    parallel list of slot counts summing to slots. Caller keeps
+    len(pair_weights) <= slots so the minimum is feasible."""
+    total = sum(w for (_fn, _tn, w) in pair_weights)
+    quotas = [slots * w / total for (_fn, _tn, w) in pair_weights]
+    alloc = [int(math.floor(q)) for q in quotas]
+    remainder = slots - sum(alloc)
+    order = sorted(range(len(pair_weights)),
+                   key=lambda i: (-(quotas[i] - alloc[i]),
+                                  -pair_weights[i][2],
+                                  pair_weights[i][0],
+                                  pair_weights[i][1]))
+    for i in order[:remainder]:
+        alloc[i] += 1
+    for i in range(len(alloc)):
+        if alloc[i] == 0:
+            donor = max(range(len(alloc)),
+                        key=lambda j: (alloc[j], pair_weights[j][2]))
+            alloc[donor] -= 1
+            alloc[i] = 1
+    return alloc
+
+
+def _select_connectors(aggregated, per_zone):
+    """Top per_zone snapped nodes by weight per (zone, direction);
+    ties by node id. aggregated maps (zone, direction) to a Counter
+    of node -> weight. Returns {(zone, direction): [nodes]}."""
+    selected = {}
+    for key, counter in aggregated.items():
+        ranked = sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))
+        selected[key] = [node for (node, _w) in ranked[:per_zone]]
+    return selected
+
+
+def add_endpoint_samples(collector, path, coords, adj, snap_max_mi,
+                         connectors_per_zone=CONNECTORS_PER_ZONE,
+                         endpoint_slots=ENDPOINT_SLOTS,
+                         endpoint_connector_pairs=ENDPOINT_CONNECTOR_PAIRS,
+                         endpoint_max_distinct=0):
+    """Read endpoint_samples.csv, snap and aggregate it, and create
+    endpoint connector tasks on the matching pair records.
+
+    Matching is by (oz, dz, from_node, to_node) identity after
+    centroid repair, across categories (folded EI/IE distribution
+    rows carry the internal/warmup category, their samples ei_ie).
+    Groups matching no eligible distribution pair are counted as
+    orphans and dropped, never turned into new pairs. Returns the
+    set of identities samples attempted (usable or not), so fallback
+    reporting can tell "no samples" from "samples all unusable".
+    Statistics land in collector.endpoint_stats.
+    """
+    stats = {"present": True, "path": path, "rows": 0,
+             "rows_by_category": Counter(),
+             "weight_by_category": defaultdict(float),
+             "snap_fail_rows": Counter(),
+             "snap_fail_weight": defaultdict(float),
+             "invalid_rows": 0, "invalid_weight": 0.0,
+             "orphan_groups": 0, "orphan_weight": 0.0,
+             "groups": 0, "connector_pairs_selected": 0,
+             "slots_allocated": 0, "group_weight": 0.0,
+             "selected_pair_weight": 0.0, "remapped_weight": 0.0,
+             "same_node_dropped_weight": 0.0}
+    collector.endpoint_stats = stats
+    # Samples as tuples (category, oz, dz, identity, weight,
+    # from_pt, to_pt, fixed_from, fixed_to); the file can carry a
+    # row per distinct trip end, so it is streamed, not loaded.
+    samples = []
+    attempted = set()
+    with open(path, "r", newline="", encoding="utf-8-sig") as fh:
+        for row in csv.DictReader(fh):
+            stats["rows"] += 1
+            category = str(row.get("category") or "").strip()
+            oz, dz = _zone_pair(row)
+            weight = _f(row.get("weight"))
+            if (category not in SAMPLE_TO_CATEGORY or oz is None
+                    or dz is None or weight is None or weight <= 0):
+                stats["invalid_rows"] += 1
+                if weight and weight > 0:
+                    stats["invalid_weight"] += weight
+                continue
+            from_pt = (_f(_col(row, "from_lon", "origin_lon")),
+                       _f(_col(row, "from_lat", "origin_lat")))
+            to_pt = (_f(_col(row, "to_lon", "dest_lon")),
+                     _f(_col(row, "to_lat", "dest_lat")))
+            from_pt = from_pt if None not in from_pt else None
+            to_pt = to_pt if None not in to_pt else None
+            fn_id, tn_id = _node_pair(row)
+            if category in ("internal", "warmup"):
+                if oz == dz or from_pt is None or to_pt is None:
+                    stats["invalid_rows"] += 1
+                    stats["invalid_weight"] += weight
+                    continue
+                if (collector.centroids.get(oz) is None
+                        or collector.centroids.get(dz) is None):
+                    stats["invalid_rows"] += 1
+                    stats["invalid_weight"] += weight
+                    continue
+                identity = collector.repaired_identity(
+                    oz, dz, collector.centroids[oz],
+                    collector.centroids[dz])
+                fixed_from = fixed_to = None
+            else:
+                if fn_id is None or tn_id is None or (
+                        from_pt is None) == (to_pt is None):
+                    # Crossing identity missing, or lon/lat on both ends
+                    # or neither: the contract puts coordinates only on
+                    # the internal end.
+                    if fn_id is not None and tn_id is not None:
+                        attempted.add((oz, dz) + collector.repaired_identity(
+                            oz, dz, fn_id, tn_id))
+                    if from_pt is None and to_pt is None:
+                        stats["snap_fail_rows"][category] += 1
+                        stats["snap_fail_weight"][category] += weight
+                    else:
+                        stats["invalid_rows"] += 1
+                        stats["invalid_weight"] += weight
+                    continue
+                identity = collector.repaired_identity(oz, dz, fn_id, tn_id)
+                fixed_from = fn_id if from_pt is None else None
+                fixed_to = tn_id if to_pt is None else None
+                # The fixed end keeps its distribution node exactly
+                # (crossing node; repair never substitutes a usable
+                # crossing endpoint, and identity already carries any
+                # centroid repair for matching).
+                if fixed_from is not None:
+                    fixed_from = identity[0]
+                if fixed_to is not None:
+                    fixed_to = identity[1]
+            attempted.add((oz, dz) + identity)
+            stats["rows_by_category"][category] += 1
+            stats["weight_by_category"][category] += weight
+            samples.append((category, oz, dz, identity, weight,
+                            from_pt, to_pt, fixed_from, fixed_to))
+
+    # Snap each distinct coordinate once per direction; trip ends
+    # repeat (home/work locations), so this is the cheap path on a
+    # large sample file. Direction-aware: origins need outgoing
+    # links, destinations incoming (snap_nodes).
+    snapped = {}
+    for direction, idx, need_outgoing in (
+            ("origin", 5, True), ("destination", 6, False)):
+        points = {}
+        for sample in samples:
+            if sample[idx] is not None:
+                points.setdefault(sample[idx], None)
+        nodes = snap_nodes(coords, adj, list(points), need_outgoing,
+                           snap_max_mi, cell=0.005)
+        snapped[direction] = dict(zip(points, nodes))
+
+    # usable tuples: (category, oz, dz, identity, weight,
+    # from_node, to_node, from_distributed, to_distributed)
+    usable = []
+    aggregated = defaultdict(Counter)   # (zone, direction) -> node wt
+    for (category, oz, dz, identity, weight, from_pt, to_pt,
+         fixed_from, fixed_to) in samples:
+        from_node = (snapped["origin"][from_pt] if from_pt is not None
+                     else fixed_from)
+        to_node = (snapped["destination"][to_pt] if to_pt is not None
+                   else fixed_to)
+        if from_node is None or to_node is None:
+            stats["snap_fail_rows"][category] += 1
+            stats["snap_fail_weight"][category] += weight
+            continue
+        usable.append((category, oz, dz, identity, weight,
+                       from_node, to_node, from_pt is not None,
+                       to_pt is not None))
+        if from_pt is not None:
+            aggregated[(oz, "origin")][from_node] += weight
+        if to_pt is not None:
+            aggregated[(dz, "destination")][to_node] += weight
+    del samples
+
+    connectors = _select_connectors(aggregated, connectors_per_zone)
+    stats["origin_connectors_per_zone"] = [
+        len(v) for (zone, direction), v in connectors.items()
+        if direction == "origin"]
+    stats["dest_connectors_per_zone"] = [
+        len(v) for (zone, direction), v in connectors.items()
+        if direction == "destination"]
+    stats["distinct_origin_connectors"] = len({
+        node for (zone, direction), v in connectors.items()
+        if direction == "origin" for node in v})
+    stats["distinct_dest_connectors"] = len({
+        node for (zone, direction), v in connectors.items()
+        if direction == "destination" for node in v})
+
+    map_cache = {}
+
+    def map_connector(zone, direction, node, exclude=None):
+        """Nearest selected connector for a snapped node (itself when
+        selected); exclude skips one node (same-node pair repair)."""
+        key = (zone, direction, node, exclude)
+        if key not in map_cache:
+            cands = [c for c in connectors.get((zone, direction), [])
+                     if c != exclude]
+            map_cache[key] = (
+                min(cands, key=lambda c: (_dist_mi(coords[node],
+                                                   coords[c]), c))
+                if cands else None)
+        return map_cache[key]
+
+    groups = {}   # (category, oz, dz, id_fn, id_tn) -> [Counter, wt]
+    for (category, oz, dz, identity, weight, from_node, to_node,
+         from_distributed, to_distributed) in usable:
+        co, cd = from_node, to_node
+        remapped = False
+        if from_distributed:
+            co = map_connector(oz, "origin", co)
+            remapped = remapped or co != from_node
+        if to_distributed:
+            cd = map_connector(dz, "destination", cd)
+            remapped = remapped or cd != to_node
+        if remapped:
+            stats["remapped_weight"] += weight
+        if co == cd:
+            # A path needs two distinct endpoints. Shift a
+            # distributed end to its next-nearest selected connector
+            # rather than dropping the weight; drop only when no
+            # alternative connector exists.
+            if to_distributed:
+                alt = map_connector(dz, "destination", to_node,
+                                    exclude=co)
+                if alt is not None:
+                    cd = alt
+            if co == cd and from_distributed:
+                alt = map_connector(oz, "origin", from_node,
+                                    exclude=cd)
+                if alt is not None:
+                    co = alt
+            if co == cd:
+                stats["same_node_dropped_weight"] += weight
+                continue
+        gkey = (category, oz, dz, identity[0], identity[1])
+        entry = groups.setdefault(gkey, [Counter(), 0.0])
+        entry[0][(co, cd)] += weight
+        entry[1] += weight
+    n_usable = len(usable)
+    del usable
+
+    top_n = min(endpoint_connector_pairs, endpoint_slots)
+    for gkey in sorted(groups):
+        category, oz, dz, id_fn, id_tn = gkey
+        counter, group_weight = groups[gkey]
+        record = collector.pairs.get((oz, dz, id_fn, id_tn))
+        if record is None or not record.eligible:
+            stats["orphan_groups"] += 1
+            stats["orphan_weight"] += group_weight
+            continue
+        ranked = sorted(counter.items(),
+                        key=lambda kv: (-kv[1], kv[0][0], kv[0][1]))
+        top = [(fn, tn, w) for ((fn, tn), w) in ranked[:top_n]]
+        alloc = _allocate_slots(top, endpoint_slots)
+        record.groups[category] = [
+            (fn, tn, slots, w)
+            for (fn, tn, w), slots in zip(top, alloc)]
+        stats["groups"] += 1
+        stats["connector_pairs_selected"] += len(top)
+        stats["slots_allocated"] += sum(alloc)
+        stats["group_weight"] += group_weight
+        stats["selected_pair_weight"] += sum(w for (_f, _t, w) in top)
+        for (fn, tn, _w), slots in zip(top, alloc):
+            k_target = (slots if endpoint_max_distinct <= 0
+                        else min(slots, endpoint_max_distinct))
+            collector.add_task(
+                oz, dz, fn, tn, SAMPLE_TO_CATEGORY[category],
+                k_target=k_target, kind="endpoint", slots=slots,
+                group_category=category, record=record)
+    collector.notes.append(
+        "endpoint samples: %d rows from %s, %d usable, %d groups "
+        "attached to distribution pairs, %d orphan groups"
+        % (stats["rows"], os.path.basename(path), n_usable,
+           stats["groups"], stats["orphan_groups"]))
+    return attempted
+
+
 def collect_tasks(demand_dir, audit_dir, centroids, coords, adj, k,
                   intrazonal_endpoint_pairs=5,
                   intrazonal_paths_per_pair=1, snap_max_mi=1.0,
                   ee_pairs_path=None, extra_pairs=(),
-                  origin_nodes=None, dest_nodes=None):
+                  origin_nodes=None, dest_nodes=None,
+                  endpoint_samples_path=None,
+                  connectors_per_zone=CONNECTORS_PER_ZONE,
+                  endpoint_slots=ENDPOINT_SLOTS,
+                  endpoint_connector_pairs=ENDPOINT_CONNECTOR_PAIRS,
+                  endpoint_max_distinct=0):
     """Find and read every demand file that exists. Returns the
     TaskCollector. extra_pairs is a list of (category, path) generic
     pair CSVs (from_zone_id, to_zone_id, from_node_id, to_node_id).
     origin_nodes/dest_nodes are centroid connector repair
-    substitutes from repair_centroids()."""
+    substitutes from repair_centroids(). endpoint_samples_path
+    overrides the default demand/endpoint_samples.csv; when neither
+    exists, eligible pairs load at their centroids exactly as
+    before distributed endpoints."""
     collector = TaskCollector(centroids, k, origin_nodes, dest_nodes)
 
     def maybe(name):
@@ -814,17 +1374,20 @@ def collect_tasks(demand_dir, audit_dir, centroids, coords, adj, k,
     internal = maybe("internal_od_distribution.csv")
     if internal:
         collector.add_distribution(internal, "internal",
-                                   nodes_required=False)
+                                   nodes_required=False,
+                                   endpoint_eligible=True)
     warmup = maybe("warmup_od_distribution.csv")
     if warmup:
         collector.add_distribution(warmup, "warmup",
-                                   nodes_required=False)
+                                   nodes_required=False,
+                                   endpoint_eligible=True)
     for name in ("ei_ie_od_distribution.csv", "ei_od_distribution.csv",
                  "ie_od_distribution.csv"):
         path = maybe(name)
         if path:
             collector.add_distribution(path, "ei_ie",
-                                       nodes_required=True)
+                                       nodes_required=True,
+                                       endpoint_eligible=True)
     # EE: directed entry->exit pairs win over the older distribution.
     ee_path = ee_pairs_path
     if not ee_path:
@@ -852,6 +1415,25 @@ def collect_tasks(demand_dir, audit_dir, centroids, coords, adj, k,
                                intrazonal_paths_per_pair, snap_max_mi)
     for category, path in extra_pairs:
         collector.add_distribution(path, category, nodes_required=True)
+    endpoint_path = endpoint_samples_path or maybe(
+        "endpoint_samples.csv")
+    if endpoint_path:
+        if not os.path.isfile(endpoint_path):
+            raise ValueError("endpoint samples file not found: %s"
+                             % endpoint_path)
+        attempted = add_endpoint_samples(
+            collector, endpoint_path, coords, adj, snap_max_mi,
+            connectors_per_zone=connectors_per_zone,
+            endpoint_slots=endpoint_slots,
+            endpoint_connector_pairs=endpoint_connector_pairs,
+            endpoint_max_distinct=endpoint_max_distinct)
+        collector.finish_endpoint_pairs(attempted,
+                                        endpoint_present=True)
+    else:
+        collector.notes.append(
+            "endpoint_samples.csv not found in demand folder; "
+            "centroid loading as before distributed endpoints")
+        collector.finish_endpoint_pairs(endpoint_present=False)
     return collector
 
 
@@ -859,45 +1441,125 @@ def collect_tasks(demand_dir, audit_dir, centroids, coords, adj, k,
 # Building and merging
 # ----------------------------------------------------------------------
 
-def _union_paths(entry, paths, max_per_key):
+def _union_state():
+    """Dedupe/coverage state for one merged dict: (seen, link_sets,
+    covered_links, covered_ids). seen/link_sets are per key and
+    built lazily, only when a non-endpoint path must dedupe against
+    that entry: slot-only entries (the bulk of a distributed build)
+    never pay for link sets of their distinct paths. covered_ids
+    keeps each distinct path object's links counted once however
+    many entries or slot lists share it."""
+    return ({}, {}, set(), set())
+
+
+def _count_covered(state, nodes):
+    if id(nodes) not in state[3]:
+        state[3].add(id(nodes))
+        state[2].update(zip(nodes, nodes[1:]))
+
+
+def _ensure_dedupe_state(choice, state, key):
+    """Build seen/link_sets for a key from its current entry
+    (distinct paths only; slot duplicates register once)."""
+    seen, link_sets = state[0], state[1]
+    if key in seen:
+        return seen[key], link_sets[key]
+    key_seen = set()
+    key_links = []
+    for nodes in choice.get(key, []):
+        tup = tuple(nodes)
+        if tup not in key_seen:
+            key_seen.add(tup)
+            key_links.append({(a, b) for a, b in zip(nodes, nodes[1:])})
+            _count_covered(state, nodes)
+    seen[key] = key_seen
+    link_sets[key] = key_links
+    return key_seen, key_links
+
+
+def _union_paths(choice, state, key, paths, max_per_key):
     """Append paths to a zone-pair entry with the EE union rules:
     skip exact duplicates and paths sharing over 85% of the shorter
-    path's links with one already in the entry. Returns how many
-    were appended."""
-    seen = {tuple(p) for p in entry}
-    entry_links = [{(a, b) for a, b in zip(p, p[1:])} for p in entry]
+    path's links with a distinct path already in the entry. Returns
+    how many were appended. Paths are appended as the same list
+    objects (never mutated afterwards), so a path shared by several
+    entries or slot lists is stored once in the pickle."""
+    entry = choice.setdefault(key, [])
+    key_seen, key_links = _ensure_dedupe_state(choice, state, key)
     added = 0
     for nodes in paths:
         if max_per_key and len(entry) >= max_per_key:
             break
-        if tuple(nodes) in seen:
+        if tuple(nodes) in key_seen:
             continue
         cand = {(a, b) for a, b in zip(nodes, nodes[1:])}
         dup = False
-        for old in entry_links:
+        for old in key_links:
             denom = min(len(cand), len(old))
             if denom and len(cand & old) / float(denom) > MAX_OVERLAP:
                 dup = True
                 break
         if dup:
             continue
-        entry.append(list(nodes))
-        seen.add(tuple(nodes))
-        entry_links.append(cand)
+        entry.append(nodes)
+        key_seen.add(tuple(nodes))
+        key_links.append(cand)
+        _count_covered(state, nodes)
         added += 1
     return added
 
 
+def _append_slot_paths(choice, state, key, task):
+    """Append an endpoint task's slot list verbatim: its distinct
+    paths, then duplicates of the best (first) path filling the
+    remaining slots. Multiplicity IS the endpoint frequency the
+    runner's uniform choice reads, so this bypasses the union
+    dedupe and the max-paths-per-key cap entirely. Returns
+    (slots_contributed, duplicate_fill)."""
+    if not task.paths:
+        return 0, 0
+    entry = choice.setdefault(key, [])
+    distinct = task.paths[:task.slots]
+    fill = task.slots - len(distinct)
+    entry.extend(distinct)
+    if fill > 0:
+        entry.extend([distinct[0]] * fill)
+    for nodes in distinct:
+        _count_covered(state, nodes)
+    return task.slots, fill
+
+
+def _task_order(task):
+    if task.kind == "endpoint":
+        order = SAMPLE_CATEGORY_ORDER.get(task.group_category, 9)
+    else:
+        order = min(CATEGORY_ORDER.get(c, 9) for c in task.categories)
+    return (order, task.oz, task.dz, task.from_node, task.to_node,
+            task.kind, task.group_category or "")
+
+
 def build_choice_sets(adj, link_cost, tasks, k=DEFAULT_K, max_rounds=0,
-                      workers=1, max_paths_per_key=0, progress=True):
+                      workers=1, max_paths_per_key=0, progress=True,
+                      stagnation_limit=None, cap_task_paths=False,
+                      choice=None, ee_choice=None, union_state=None,
+                      ee_union_state=None):
     """Compute paths for every task and union them by zone pair.
 
     tasks: list of Task. Returns (choice, ee_choice, stats) where
     choice is the merged {(oz, dz): [[nodes], ...]}, ee_choice holds
     only the paths generated for EE tasks, and stats carries the
-    Dijkstra run count, origin count, covered links, and collisions.
-    Each task's n_paths is filled in (paths generated for its node
-    pair, before union dedupe).
+    Dijkstra run count, origin count, covered links, collisions,
+    and slot accounting. Each task's n_paths/paths are filled in
+    (distinct paths generated for its node pair, before union
+    dedupe; endpoint tasks contribute their slots on top of that).
+
+    cap_task_paths (endpoint mode) truncates each task's credited
+    paths to its own k_target: destinations are grouped by origin
+    node, so a connector pair asking for 12 distinct paths would
+    otherwise hand 12 paths to a centroid task sharing its nodes.
+    Without endpoint samples it stays off and behaviour is exactly
+    the centroid build's. Passing choice/union_state continues
+    merging into an existing build (fallback and retry phases).
     """
     if max_rounds <= 0:
         max_rounds = max(2 * k, 4)
@@ -919,7 +1581,8 @@ def build_choice_sets(adj, link_cost, tasks, k=DEFAULT_K, max_rounds=0,
         import multiprocessing
         with multiprocessing.Pool(
                 processes=workers, initializer=_worker_init,
-                initargs=(adj, link_cost, max_rounds)) as pool:
+                initargs=(adj, link_cost, max_rounds,
+                          stagnation_limit)) as pool:
             for done, (origin, chosen, runs) in enumerate(
                     pool.imap(_worker_run, jobs), 1):
                 results[origin] = chosen
@@ -930,7 +1593,8 @@ def build_choice_sets(adj, link_cost, tasks, k=DEFAULT_K, max_rounds=0,
     else:
         for done, (origin, dest_targets) in enumerate(jobs, 1):
             chosen, runs = paths_from_origin(
-                adj, link_cost, origin, dest_targets, max_rounds)
+                adj, link_cost, origin, dest_targets, max_rounds,
+                stagnation_limit)
             results[origin] = chosen
             total_runs += runs
             if progress and (done % 50 == 0 or done == len(jobs)):
@@ -938,56 +1602,74 @@ def build_choice_sets(adj, link_cost, tasks, k=DEFAULT_K, max_rounds=0,
                     % (done, len(jobs), time.time() - started))
 
     # Credit each task with the paths found for its node pair.
-    task_paths = {}
     for task in tasks:
-        found = results.get(task.from_node, {}).get(task.to_node, [])
-        task.n_paths = len(found)
-        if not found:
+        paths = results.get(task.from_node, {}).get(task.to_node, [])
+        if cap_task_paths:
+            paths = paths[:task.k_target]
+        task.paths = paths
+        task.n_paths = len(paths)
+        if not paths:
             if task.from_node not in adj:
                 task.zero_reason = ("origin node has no outgoing links "
                                     "(wrong carriageway endpoint?)")
             else:
                 task.zero_reason = "no path in the network"
-        task_paths[task.key()] = [nodes for (nodes, _lids) in found]
+        else:
+            task.zero_reason = ""
+    n_origins = len(jobs)
+    del results, by_origin, jobs
 
-    # Union into zone-pair entries, guided categories before EE.
-    def task_order(task):
-        return (min(CATEGORY_ORDER.get(c, 9) for c in task.categories),
-                task.oz, task.dz, task.from_node, task.to_node)
-
-    choice = {}
-    ee_choice = {}
+    # Union into zone-pair entries, guided categories before EE,
+    # slot lists concatenated in category order.
+    if choice is None:
+        choice = {}
+    if ee_choice is None:
+        ee_choice = {}
+    if union_state is None:
+        union_state = _union_state()
+    if ee_union_state is None:
+        ee_union_state = _union_state()
     key_categories = defaultdict(set)
-    for task in sorted(tasks, key=task_order):
-        paths = task_paths[task.key()]
-        if not paths:
+    slots_contributed = 0
+    duplicate_fill = 0
+    for task in sorted(tasks, key=_task_order):
+        if not task.paths:
             continue
         key = (task.oz, task.dz)
         key_categories[key].update(task.categories)
-        _union_paths(choice.setdefault(key, []), paths,
-                     max_paths_per_key)
-        if "ee" in task.categories:
-            _union_paths(ee_choice.setdefault(key, []), paths,
+        if task.kind == "endpoint":
+            contributed, fill = _append_slot_paths(
+                choice, union_state, key, task)
+            slots_contributed += contributed
+            duplicate_fill += fill
+        else:
+            _union_paths(choice, union_state, key, task.paths,
                          max_paths_per_key)
+            if task.kind == "ee":
+                _union_paths(ee_choice, ee_union_state, key,
+                             task.paths, max_paths_per_key)
     # An entry can only be empty if every path was deduped against
     # itself, which cannot happen for the first path; guard anyway,
     # because an empty entry crashes the agent generator.
-    choice = {key: paths for key, paths in choice.items() if paths}
-    ee_choice = {key: paths for key, paths in ee_choice.items() if paths}
+    for key in [key for key, paths in choice.items() if not paths]:
+        del choice[key]
+    for key in [key for key, paths in ee_choice.items() if not paths]:
+        del ee_choice[key]
 
-    covered = set()
-    for paths in choice.values():
-        for nodes in paths:
-            covered.update(zip(nodes, nodes[1:]))
+    covered = union_state[2]
     collisions = {key: sorted(cats) for key, cats in key_categories.items()
                   if len(cats) > 1}
     stats = {
-        "origins": len(jobs),
+        "origins": n_origins,
         "dijkstra_runs": total_runs,
         "max_rounds": max_rounds,
         "seconds": time.time() - started,
         "covered_links": covered,
         "collisions": collisions,
+        "slots_contributed": slots_contributed,
+        "duplicate_fill": duplicate_fill,
+        "union_state": union_state,
+        "ee_union_state": ee_union_state,
     }
     return choice, ee_choice, stats
 
@@ -996,19 +1678,24 @@ def build_choice_sets(adj, link_cost, tasks, k=DEFAULT_K, max_rounds=0,
 # Coverage report
 # ----------------------------------------------------------------------
 
-def coverage_rows(tasks, zero_records):
-    """Per-category requested/covered counts. A pair is requested
-    once per category that asked for it; covered means at least one
-    path was generated for its node pair."""
+def coverage_rows(pairs, zero_records):
+    """Per-category requested/covered counts over pair records. A
+    pair is requested once per category that asked for it; covered
+    means it ended with at least one path from any of its tasks
+    (endpoint slots, centroid fallback, EE, intrazonal), zero only
+    when it ended with none. The histogram counts paths contributed
+    per pair, so distributed pairs show their slot totals (20, or
+    40 when internal and warmup share a key)."""
     cats = {}
-    for task in tasks:
-        for cat in task.categories:
+    for record in pairs:
+        record.refresh_paths()
+        for cat in record.categories:
             row = cats.setdefault(cat, {"category": cat, "requested": 0,
                                         "covered": 0, "zero": 0,
                                         "path_hist": Counter()})
             row["requested"] += 1
-            row["path_hist"][task.n_paths] += 1
-            if task.n_paths > 0:
+            row["path_hist"][record.n_paths] += 1
+            if record.n_paths > 0:
                 row["covered"] += 1
             else:
                 row["zero"] += 1
@@ -1024,19 +1711,133 @@ def coverage_rows(tasks, zero_records):
         cats, key=lambda c: CATEGORY_ORDER.get(c, 9))]
 
 
-def write_coverage(audit_dir, tasks, zero_records, choice, ee_choice,
-                   stats, link_stats, notes, k):
+def _min_median_max(values):
+    if not values:
+        return "none"
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    median = (ordered[mid] if len(ordered) % 2
+              else (ordered[mid - 1] + ordered[mid]) / 2.0)
+    return "min %s, median %s, max %s over %d zones" % (
+        ordered[0], median, ordered[-1], len(ordered))
+
+
+def endpoint_report_lines(stats, share_totals, tasks, records):
+    """Coverage-report lines for the distributed-endpoint build.
+    stats is collector.endpoint_stats (sample-side accounting);
+    task/record outcomes (slots contributed, duplicate fill, pairs
+    whose connector tasks all failed) are read off the build."""
+    if not stats.get("present"):
+        return []
+    lines = []
+    by_cat = ", ".join(
+        "%s %d rows / %.0f weight" % (
+            cat, stats["rows_by_category"].get(cat, 0),
+            stats["weight_by_category"].get(cat, 0.0))
+        for cat in ("internal", "warmup", "ei_ie", "ei_ie_warmup")
+        if stats["rows_by_category"].get(cat))
+    lines.append("sample rows: %d (%s)" % (stats["rows"], by_cat))
+    snap = ", ".join(
+        "%s %d rows / %.0f weight lost" % (
+            cat, stats["snap_fail_rows"].get(cat, 0),
+            stats["snap_fail_weight"].get(cat, 0.0))
+        for cat in ("internal", "warmup", "ei_ie", "ei_ie_warmup")
+        if stats["snap_fail_rows"].get(cat))
+    lines.append("snap failures: %s" % (snap or "none"))
+    if stats["invalid_rows"]:
+        lines.append("invalid sample rows dropped: %d (%.0f weight)"
+                     % (stats["invalid_rows"],
+                        stats["invalid_weight"]))
+    lines.append("origin connectors per zone: %s (%d distinct nodes)"
+                 % (_min_median_max(
+                     stats["origin_connectors_per_zone"]),
+                    stats["distinct_origin_connectors"]))
+    lines.append("destination connectors per zone: %s "
+                 "(%d distinct nodes)"
+                 % (_min_median_max(stats["dest_connectors_per_zone"]),
+                    stats["distinct_dest_connectors"]))
+    if stats["group_weight"]:
+        lines.append(
+            "groups attached: %d, connector pairs selected: %d, "
+            "slots allocated: %d; top pairs hold %.1f%% of usable "
+            "sample weight, %.1f%% of weight remapped to a selected "
+            "connector"
+            % (stats["groups"], stats["connector_pairs_selected"],
+               stats["slots_allocated"],
+               100.0 * stats["selected_pair_weight"]
+               / stats["group_weight"],
+               100.0 * stats["remapped_weight"]
+               / stats["group_weight"]))
+    if stats["orphan_groups"]:
+        lines.append("orphan sample groups (no matching distribution "
+                     "pair): %d, %.0f weight"
+                     % (stats["orphan_groups"],
+                        stats["orphan_weight"]))
+    if stats["same_node_dropped_weight"]:
+        lines.append("same-node connector weight dropped: %.0f"
+                     % stats["same_node_dropped_weight"])
+    endpoint_tasks = [t for t in tasks if t.kind == "endpoint"]
+    contributed = sum(t.slots for t in endpoint_tasks if t.n_paths)
+    lost = sum(t.slots for t in endpoint_tasks if not t.n_paths)
+    fill = sum(t.slots - len(t.paths) for t in endpoint_tasks
+               if t.n_paths)
+    distinct = len({id(p) for t in endpoint_tasks for p in t.paths})
+    lines.append(
+        "slots contributed: %d (%d distinct endpoint paths, %d "
+        "duplicate-fill); slots lost to failed connector pairs: %d "
+        "over %d tasks"
+        % (contributed, distinct, fill, lost,
+           sum(1 for t in endpoint_tasks if not t.n_paths)))
+    n_endpoint_fallback = sum(1 for r in records
+                              if r.endpoint_fallback)
+    if n_endpoint_fallback:
+        lines.append("pairs whose connector pairs all failed and "
+                     "fell back to the centroid task: %d"
+                     % n_endpoint_fallback)
+    for cat in ENDPOINT_CATEGORIES:
+        count = stats.get("fallback_counts", {}).get(cat, 0)
+        if count:
+            share = stats.get("fallback_shares", {}).get(cat, 0.0)
+            total = share_totals.get(cat, 0.0)
+            lines.append(
+                "centroid fallback pairs (%s): %d, demand share "
+                "%.4f%s" % (cat, count, share,
+                            " (%.2f%% of category share)"
+                            % (100.0 * share / total) if total else ""))
+    for cat in ENDPOINT_CATEGORIES:
+        count = stats.get("shared_sample_counts", {}).get(cat, 0)
+        if count:
+            lines.append(
+                "pairs served only by another category's samples "
+                "(%s): %d (shared endpoint mix, not centroid "
+                "fallback)" % (cat, count))
+    return lines
+
+
+def write_coverage(audit_dir, pairs, zero_records, choice, ee_choice,
+                   stats, link_stats, notes, k, endpoint_lines=()):
     os.makedirs(audit_dir, exist_ok=True)
-    rows = coverage_rows(tasks, zero_records)
+    rows = coverage_rows(pairs, zero_records)
     zero_all = list(zero_records)
-    for task in tasks:
-        if task.n_paths == 0:
-            for cat in sorted(task.categories):
+    for record in pairs:
+        if record.refresh_paths() == 0:
+            # Node columns show the final attempted endpoints (the
+            # centroid task's, after any repair retry substitutes),
+            # as the pre-endpoint zero list did.
+            attempted = next(
+                (t for t in record.tasks
+                 if t.kind in ("centroid", "extra")), None)
+            if attempted is None and record.tasks:
+                attempted = record.tasks[0]
+            for cat in sorted(record.categories):
                 zero_all.append({
-                    "category": cat, "from_zone": task.oz,
-                    "to_zone": task.dz, "from_node": task.from_node,
-                    "to_node": task.to_node,
-                    "reason": task.zero_reason or "no path"})
+                    "category": cat, "from_zone": record.oz,
+                    "to_zone": record.dz,
+                    "from_node": (attempted.from_node if attempted
+                                  else record.from_node),
+                    "to_node": (attempted.to_node if attempted
+                                else record.to_node),
+                    "reason": record.zero_reason or "no path"})
     zero_all.sort(key=lambda r: (CATEGORY_ORDER.get(r["category"], 9),
                                  r["from_zone"] or -1,
                                  r["to_zone"] or -1))
@@ -1102,6 +1903,11 @@ def write_coverage(audit_dir, tasks, zero_records, choice, ee_choice,
                         link_stats["distinct_node_pairs"],
                         100.0 * len(covered)
                         / link_stats["distinct_node_pairs"]))
+    if endpoint_lines:
+        lines.append("")
+        lines.append("Distributed endpoints (endpoint_samples.csv):")
+        for line in endpoint_lines:
+            lines.append("  " + line)
     collisions = stats["collisions"]
     lines.append("")
     lines.append("Zone keys shared by more than one category: %d"
@@ -1137,16 +1943,32 @@ def write_coverage(audit_dir, tasks, zero_records, choice, ee_choice,
 def retry_zero_centroid_tasks(adj, link_cost, tasks, choice, stats,
                               centroids, origin_nodes, dest_nodes,
                               coords, k, max_rounds, workers,
-                              max_paths_per_key, max_mi, progress=True):
-    """Retry pathless non-EE/intrazonal tasks with substitute
-    centroid endpoints.
+                              max_paths_per_key, max_mi, progress=True,
+                              stagnation_limit=None,
+                              cap_task_paths=False):
+    """Retry pathless centroid tasks with substitute endpoints.
+    Endpoint connector tasks are never retried here (their endpoints
+    are real trip-end connectors, not centroids; a pair whose
+    connector tasks all fail gets a centroid task instead, which
+    this retry then covers). EE/intrazonal tasks are likewise
+    untouched, as before.
 
     Covers centroids that have links in both directions yet are
-    unreachable (destination zones 125/174 on the 2026-12-15 run):
-    the pre-pass repair cannot see those, only the failed paths
-    can. Each round advances the destination substitute to the
-    next-nearest usable node (origin substitute once destination
-    candidates run out), up to three rounds. Mutates the tasks'
+    unreachable (destination zones 125/174 on the 2026-12-15 run)
+    and origin centroids trapped in a directed component that
+    reaches some destinations but not others (zone 139 on the same
+    run: all 334 remaining internal zero pairs shared that origin,
+    and destination-only retries never resolved them). The pre-pass
+    repair cannot see either pattern; only the failed paths can.
+
+    Round 1 advances the destination substitute (the 125/174
+    pattern); after that origin and destination alternate, so a
+    trapped origin advances even though destination candidates
+    within max_mi never run out. Each direction is capped per task
+    (RETRY_MAX_ORIGIN_CANDIDATES / RETRY_MAX_DEST_CANDIDATES).
+    Within a round, every task sharing a zone endpoint gets the
+    same substitute node, so one origin zone does not scatter its
+    tasks over hundreds of candidate nodes. Mutates the tasks'
     endpoints and n_paths, unions any paths found into choice, and
     returns (substitutions, notes) for the audit trail. Tasks whose
     endpoints are not zone centroids (crossing entry/exit nodes)
@@ -1154,7 +1976,17 @@ def retry_zero_centroid_tasks(adj, link_cost, tasks, choice, stats,
     """
     substitutions = []
     notes = []
+    if not stats.get("union_state"):
+        state = _union_state()
+        for key, paths in choice.items():
+            for nodes in paths:
+                _count_covered(state, nodes)
+        stats["union_state"] = state
     tried = {}   # (zone, direction) -> set of nodes already used
+    advances = {}   # id(task) -> {"origin": n, "destination": n}
+    caps = {"origin": RETRY_MAX_ORIGIN_CANDIDATES,
+            "destination": RETRY_MAX_DEST_CANDIDATES}
+    audited = set()   # (round, zone, direction, substitute) logged
 
     def endpoint_zone(task, direction):
         if direction == "origin":
@@ -1180,43 +2012,62 @@ def retry_zero_centroid_tasks(adj, link_cost, tasks, choice, stats,
             return cands[0][1], cands[0][0]
         return None, None
 
-    for round_no in range(1, 4):
+    for round_no in range(1, RETRY_MAX_ROUNDS + 1):
         zero = [t for t in tasks if t.n_paths == 0
-                and not t.categories <= {"ee", "intrazonal"}]
+                and t.kind in ("centroid", "extra")]
         if not zero:
             break
+        # Destination first (the unreachable-destination pattern),
+        # then alternate so the origin substitute advances too.
+        if round_no % 2 == 1:
+            order = ("destination", "origin")
+        else:
+            order = ("origin", "destination")
+        round_cache = {}   # (zone, direction) -> (sub, dist)
         retry = []
         for task in zero:
-            # Destination first (the 125/174 pattern), origin once
-            # destination substitutes are exhausted or inapplicable.
+            counts = advances.setdefault(
+                id(task), {"origin": 0, "destination": 0})
             moved = False
-            for direction in ("destination", "origin"):
+            for direction in order:
+                if counts[direction] >= caps[direction]:
+                    continue
                 zone = endpoint_zone(task, direction)
                 if zone is None:
                     continue
-                sub, dist = next_substitute(zone, direction)
+                key = (zone, direction)
+                if key not in round_cache:
+                    round_cache[key] = next_substitute(zone, direction)
+                sub, dist = round_cache[key]
                 if sub is None:
                     continue
                 old = (task.to_node if direction == "destination"
                        else task.from_node)
-                tried.setdefault((zone, direction), set()).add(old)
-                tried[(zone, direction)].add(sub)
+                if sub == old:
+                    continue
+                tried.setdefault(key, set()).add(old)
+                tried[key].add(sub)
                 if direction == "destination":
                     task.to_node = sub
                 else:
                     task.from_node = sub
-                substitutions.append({
-                    "zone": zone, "direction": direction,
-                    "centroid_node": centroids.get(zone),
-                    "substitute_node": sub,
-                    "dist_mi": round(dist, 3),
-                    "reason": "retry round %d after zero path "
-                              "(replaced node %d)" % (round_no, old)})
-                notes.append(
-                    "centroid repair retry %d: zone %d %s node %d "
-                    "-> node %d (%.2f mi from centroid) for pair "
-                    "(%d, %d)" % (round_no, zone, direction, old,
-                                  sub, dist, task.oz, task.dz))
+                counts[direction] += 1
+                audit_key = (round_no, zone, direction, sub)
+                if audit_key not in audited:
+                    audited.add(audit_key)
+                    substitutions.append({
+                        "zone": zone, "direction": direction,
+                        "centroid_node": centroids.get(zone),
+                        "substitute_node": sub,
+                        "dist_mi": round(dist, 3),
+                        "reason": "retry round %d after zero path "
+                                  "(replaced node %d)"
+                                  % (round_no, old)})
+                    notes.append(
+                        "centroid repair retry %d: zone %d %s node %d "
+                        "-> node %d (%.2f mi from centroid) for pair "
+                        "(%d, %d)" % (round_no, zone, direction, old,
+                                      sub, dist, task.oz, task.dz))
                 moved = True
                 break
             if moved:
@@ -1227,20 +2078,16 @@ def retry_zero_centroid_tasks(adj, link_cost, tasks, choice, stats,
         if progress:
             log("centroid repair retry %d: %d zero-path task(s) with "
                 "substitute endpoints" % (round_no, len(retry)))
-        found, _ee, retry_stats = build_choice_sets(
+        _found, _ee, retry_stats = build_choice_sets(
             adj, link_cost, retry, k=k, max_rounds=max_rounds,
             workers=workers, max_paths_per_key=max_paths_per_key,
-            progress=progress)
-        for key, paths in found.items():
-            _union_paths(choice.setdefault(key, []), paths,
-                         max_paths_per_key)
+            progress=progress, stagnation_limit=stagnation_limit,
+            cap_task_paths=cap_task_paths, choice=choice,
+            union_state=stats.get("union_state"))
         stats["dijkstra_runs"] += retry_stats["dijkstra_runs"]
         stats["seconds"] += retry_stats["seconds"]
-    covered = set()
-    for paths in choice.values():
-        for nodes in paths:
-            covered.update(zip(nodes, nodes[1:]))
-    stats["covered_links"] = covered
+        stats["union_state"] = retry_stats["union_state"]
+    stats["covered_links"] = stats["union_state"][2]
     return substitutions, notes
 
 
@@ -1267,7 +2114,12 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
               intrazonal_endpoint_pairs=5, intrazonal_paths_per_pair=1,
               snap_max_mi=1.0, ee_pairs_path=None, centroids_path=None,
               extra_pairs=(), max_paths_per_key=0, progress=True,
-              centroid_repair_max_mi=CENTROID_REPAIR_MAX_MI):
+              centroid_repair_max_mi=CENTROID_REPAIR_MAX_MI,
+              endpoint_samples_path=None,
+              connectors_per_zone=CONNECTORS_PER_ZONE,
+              endpoint_slots=ENDPOINT_SLOTS,
+              endpoint_connector_pairs=ENDPOINT_CONNECTOR_PAIRS,
+              endpoint_max_distinct=0):
     """Read network + demand, build, write pickles and coverage.
 
     Returns a result dict (choice, ee_choice, coverage, stats,
@@ -1309,9 +2161,21 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
         intrazonal_paths_per_pair=intrazonal_paths_per_pair,
         snap_max_mi=snap_max_mi, ee_pairs_path=ee_pairs_path,
         extra_pairs=extra_pairs, origin_nodes=origin_nodes,
-        dest_nodes=dest_nodes)
+        dest_nodes=dest_nodes,
+        endpoint_samples_path=endpoint_samples_path,
+        connectors_per_zone=connectors_per_zone,
+        endpoint_slots=endpoint_slots,
+        endpoint_connector_pairs=endpoint_connector_pairs,
+        endpoint_max_distinct=endpoint_max_distinct)
     collector.notes = repair_notes + collector.notes
-    tasks = list(collector.tasks.values())
+    tasks = collector.tasks
+    records = list(collector.pairs.values())
+    endpoint_present = bool(collector.endpoint_stats.get("present"))
+    if endpoint_present and max_paths_per_key:
+        collector.notes.append(
+            "WARNING: --max-paths-per-key %d caps non-endpoint paths "
+            "only; endpoint slot lists are exempt so endpoint "
+            "frequency is not truncated" % max_paths_per_key)
     if not tasks and not collector.zero:
         raise ValueError(
             "no demand files found in %s (looked for internal/"
@@ -1321,20 +2185,70 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
     if progress:
         for note in collector.notes:
             log(note)
-        log("tasks: %d distinct node pairs, %d pairs not attemptable"
-            % (len(tasks), len(collector.zero)))
+        log("tasks: %d node-pair tasks over %d pairs, %d pairs not "
+            "attemptable" % (len(tasks), len(records),
+                             len(collector.zero)))
 
+    # Endpoint mode needs enough penalty rounds for a connector pair
+    # to find up to its slot count of distinct paths, plus the
+    # stagnation stop so origins do not run every round when the
+    # overlap rule stops accepting alternates. Centroid-only builds
+    # keep the original rounds exactly.
+    effective_rounds = max_rounds
+    stagnation_limit = None
+    if endpoint_present:
+        stagnation_limit = ENDPOINT_STAGNATION_ROUNDS
+        if effective_rounds <= 0:
+            effective_rounds = max(2 * k, 4, endpoint_slots)
     choice, ee_choice, stats = build_choice_sets(
-        adj, link_cost, tasks, k=k, max_rounds=max_rounds,
+        adj, link_cost, tasks, k=k, max_rounds=effective_rounds,
         workers=workers, max_paths_per_key=max_paths_per_key,
-        progress=progress)
+        progress=progress, stagnation_limit=stagnation_limit,
+        cap_task_paths=endpoint_present)
+
+    if endpoint_present:
+        # A pair whose connector pairs all failed (and which has no
+        # other paths) falls back to the centroid task, with the
+        # repair/retry below. Pairs with some connector paths keep
+        # them; their lost slots are reported, not replaced.
+        fallback_tasks = []
+        for record in records:
+            if record.groups and record.refresh_paths() == 0:
+                record.endpoint_fallback = True
+                cats = [c for c in record.categories
+                        if c in ENDPOINT_CATEGORIES]
+                fallback_tasks.append(collector.add_task(
+                    record.oz, record.dz, record.from_node,
+                    record.to_node, cats, kind="centroid",
+                    record=record))
+        if fallback_tasks:
+            if progress:
+                log("endpoint fallback: %d pair(s) with no connector "
+                    "paths get centroid tasks" % len(fallback_tasks))
+            _c, _e, fb_stats = build_choice_sets(
+                adj, link_cost, fallback_tasks, k=k,
+                max_rounds=effective_rounds, workers=workers,
+                max_paths_per_key=max_paths_per_key,
+                progress=progress,
+                stagnation_limit=stagnation_limit,
+                cap_task_paths=True, choice=choice,
+                ee_choice=ee_choice,
+                union_state=stats["union_state"],
+                ee_union_state=stats["ee_union_state"])
+            stats["dijkstra_runs"] += fb_stats["dijkstra_runs"]
+            stats["seconds"] += fb_stats["seconds"]
 
     retry_subs, retry_notes = retry_zero_centroid_tasks(
         adj, link_cost, tasks, choice, stats, centroids,
-        origin_nodes, dest_nodes, coords, k, max_rounds, workers,
-        max_paths_per_key, centroid_repair_max_mi,
-        progress=progress)
+        origin_nodes, dest_nodes, coords, k, effective_rounds,
+        workers, max_paths_per_key, centroid_repair_max_mi,
+        progress=progress, stagnation_limit=stagnation_limit,
+        cap_task_paths=endpoint_present)
     substitutions = substitutions + retry_subs
+    # Dedupe state is build-internal and can be large; covered_links
+    # (kept in stats) is all the report needs from it.
+    stats.pop("union_state", None)
+    stats.pop("ee_union_state", None)
     collector.notes.extend(retry_notes)
     if progress:
         for note in retry_notes:
@@ -1356,9 +2270,26 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
                 not paths or any(len(p) < 2 for p in paths)
                 for paths in check.values()):
             raise ValueError("verification failed for %s" % path)
-    coverage = write_coverage(audit_dir, tasks, collector.zero, choice,
-                              ee_choice, stats, link_stats,
-                              collector.notes, k)
+    for record in records:
+        if record.refresh_paths() == 0:
+            reasons = [t.zero_reason for t in record.tasks
+                       if t.kind != "endpoint" and t.zero_reason]
+            if record.groups and record.endpoint_fallback:
+                record.zero_reason = (
+                    "no path from endpoint connectors or centroid "
+                    "fallback (%s)" % (reasons[0] if reasons
+                                       else "no path"))
+            elif reasons:
+                record.zero_reason = reasons[0]
+            else:
+                record.zero_reason = "no path in the network"
+    endpoint_lines = endpoint_report_lines(
+        collector.endpoint_stats, collector.category_share_total,
+        tasks, records)
+    coverage = write_coverage(audit_dir, records, collector.zero,
+                              choice, ee_choice, stats, link_stats,
+                              collector.notes, k,
+                              endpoint_lines=endpoint_lines)
     if progress:
         log("wrote %s (%d zone pairs) and %s (%d EE zone pairs)"
             % (choice_path, len(choice), ee_path, len(ee_choice)))
@@ -1368,9 +2299,11 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
                 % (row["category"], row["covered"], row["requested"],
                    row["zero"]))
     return {"choice": choice, "ee_choice": ee_choice, "tasks": tasks,
-            "coverage": coverage, "stats": stats,
+            "pairs": records, "coverage": coverage, "stats": stats,
             "link_stats": link_stats, "choice_path": choice_path,
             "ee_path": ee_path, "notes": collector.notes,
+            "endpoint_stats": collector.endpoint_stats,
+            "endpoint_lines": endpoint_lines,
             "centroid_substitutions": substitutions}
 
 
@@ -1398,7 +2331,8 @@ def main(argv=None):
                          "are identical, merging stays in this process)")
     ap.add_argument("--max-rounds", type=int, default=0,
                     help="penalty rounds per origin (default max(2k,4), "
-                         "as in build_ee_choice_sets.py)")
+                         "as in build_ee_choice_sets.py; with endpoint "
+                         "samples, max(2k,4,--endpoint-slots))")
     ap.add_argument("--intrazonal-endpoint-pairs", type=int, default=5,
                     help="representative endpoint pairs kept per zone "
                          "(default 5)")
@@ -1407,8 +2341,31 @@ def main(argv=None):
                          "(default 1, so a zone gets about k paths "
                          "spread over distinct real endpoints)")
     ap.add_argument("--snap-max-mi", type=float, default=1.0,
-                    help="max distance to snap intrazonal endpoint "
-                         "coordinates to a node (default 1.0 mi)")
+                    help="max distance to snap endpoint coordinates "
+                         "(intrazonal and endpoint_samples.csv) to a "
+                         "usable node (default 1.0 mi)")
+    ap.add_argument("--endpoint-samples", default=None,
+                    help="distributed endpoint samples CSV (default: "
+                         "demand/endpoint_samples.csv when it exists; "
+                         "absent means centroid loading)")
+    ap.add_argument("--connectors-per-zone", type=int,
+                    default=CONNECTORS_PER_ZONE,
+                    help="endpoint connector nodes kept per "
+                         "zone-direction (default 8)")
+    ap.add_argument("--endpoint-slots", type=int,
+                    default=ENDPOINT_SLOTS,
+                    help="list slots per distributed pair category, "
+                         "split across connector pairs by weight "
+                         "(default 20)")
+    ap.add_argument("--endpoint-connector-pairs", type=int,
+                    default=ENDPOINT_CONNECTOR_PAIRS,
+                    help="connector pairs kept per distributed pair "
+                         "category (default 5)")
+    ap.add_argument("--endpoint-max-distinct-per-pair", type=int,
+                    default=0,
+                    help="cap distinct paths generated per connector "
+                         "pair, duplicate-filling the rest of its "
+                         "slots (default 0 = up to its slot count)")
     ap.add_argument("--ee-pairs", default=None,
                     help="directed EE pairs CSV (entry node -> exit "
                          "node); default: audit/ee_od_pairs_directed.csv")
@@ -1421,8 +2378,10 @@ def main(argv=None):
                          "to_zone_id, from_node_id, to_node_id "
                          "(repeatable)")
     ap.add_argument("--max-paths-per-key", type=int, default=0,
-                    help="cap paths in one merged zone-pair entry "
-                         "(default 0 = no cap, as in the EE union)")
+                    help="cap non-endpoint paths in one merged "
+                         "zone-pair entry (default 0 = no cap, as in "
+                         "the EE union; endpoint slot lists are "
+                         "exempt so frequency is not truncated)")
     ap.add_argument("--centroid-repair-max-mi", type=float,
                     default=CENTROID_REPAIR_MAX_MI,
                     help="max distance for a substitute node when a "
@@ -1434,6 +2393,14 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.k < 1:
         ap.error("--k must be >= 1")
+    if args.connectors_per_zone < 1:
+        ap.error("--connectors-per-zone must be >= 1")
+    if args.endpoint_slots < 1:
+        ap.error("--endpoint-slots must be >= 1")
+    if args.endpoint_connector_pairs < 1:
+        ap.error("--endpoint-connector-pairs must be >= 1")
+    if args.endpoint_max_distinct_per_pair < 0:
+        ap.error("--endpoint-max-distinct-per-pair must be >= 0")
 
     def folder(explicit, sub):
         if explicit:
@@ -1464,7 +2431,12 @@ def main(argv=None):
             snap_max_mi=args.snap_max_mi, ee_pairs_path=args.ee_pairs,
             centroids_path=args.centroids, extra_pairs=extra_pairs,
             max_paths_per_key=args.max_paths_per_key,
-            centroid_repair_max_mi=args.centroid_repair_max_mi)
+            centroid_repair_max_mi=args.centroid_repair_max_mi,
+            endpoint_samples_path=args.endpoint_samples,
+            connectors_per_zone=args.connectors_per_zone,
+            endpoint_slots=args.endpoint_slots,
+            endpoint_connector_pairs=args.endpoint_connector_pairs,
+            endpoint_max_distinct=args.endpoint_max_distinct_per_pair)
     except (ValueError, OSError) as e:
         print("[choice] ERROR: %s" % e, file=sys.stderr)
         return 1

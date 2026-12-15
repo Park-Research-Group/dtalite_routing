@@ -63,6 +63,21 @@ Outputs:
       coordinate pairs for intrazonal legs (reservoir sample, up to
       --intrazonal-sample pairs per zone and window). See the contract
       extension note below.
+  demand/endpoint_samples.csv
+      category, from_zone_id, to_zone_id, from_node_id, to_node_id,
+      from_lon, from_lat, to_lon, to_lat, weight -- reservoir sample
+      (up to --endpoint-sample per OD pair) of real trip-end coords
+      for interzonal legs, so choice sets can load distributed
+      endpoints instead of the single zone centroid. Categories:
+      internal (peak II, mapped zones differ), warmup (warmup II),
+      ei_ie / ei_ie_warmup (peak/warmup EI/IE, keyed by the
+      distribution row's zones and node ids; coords only on the
+      internal end, blank on the crossing end). Internal/warmup rows
+      have blank node ids and both ends' coords. weight = pair leg
+      count / samples emitted for the pair, so weights sum to the
+      exact pair leg count; legs with missing coords are counted in
+      the manifest but not sampled. Intrazonal (diagonal) legs stay
+      in intrazonal_endpoint_pairs.csv.
   demand/internal_departure_profile.csv
   demand/warmup_departure_profile.csv
   demand/ei_ie_departure_profile.csv
@@ -549,11 +564,23 @@ def build_zone_assignments(medians, affine, centroids, crossings):
 # Pass 2: leg classification and counting
 # ----------------------------------------------------------------------
 
+_ENDPOINT_CATEGORY_CODES = {"internal": 1, "warmup": 2, "ei_ie": 3,
+                            "ei_ie_warmup": 4}
+
+
+def _endpoint_seed(key):
+    """Deterministic per-pair reservoir seed (hash() is salted)."""
+    seed = 900001 + _ENDPOINT_CATEGORY_CODES[key[0]]
+    for value in key[1:]:
+        seed = (seed * 1000003 + value) & 0xFFFFFFFFFFFFFFFF
+    return seed
+
+
 class DemandCounts:
     """All pass-2 counters. OD counters hold exact leg counts; shares
     are derived at write time."""
 
-    def __init__(self, intrazonal_cap):
+    def __init__(self, intrazonal_cap, endpoint_sample_cap=20):
         self.internal_peak = Counter()       # (oz, dz) mapped, II peak
         self.internal_warmup = Counter()     # (oz, dz) mapped, II warmup
         self.ei_ie_peak = Counter()          # (direction, fz, tz, fn, tn)
@@ -568,6 +595,13 @@ class DemandCounts:
         self.intrazonal_bad_coords = 0
         self.intrazonal_reservoirs = {}      # (window, zone) -> Reservoir
         self.intrazonal_cap = intrazonal_cap
+        self.endpoint_cap = endpoint_sample_cap
+        # (category, from_zone, to_zone[, from_node, to_node]) ->
+        # [sampleable legs seen, sampled coord tuples, prng state].
+        # The state stays None until a pair exceeds the cap, so the
+        # many small pairs carry no RNG state at all.
+        self.endpoint_reservoirs = {}
+        self.endpoint_missing_coords = Counter()  # category -> legs
         # audit leg-end counts per original zone needing mapping
         self.zone_ends = defaultdict(Counter)  # zone -> Counter(window)
         self.fallback_mappings = 0
@@ -582,6 +616,28 @@ class DemandCounts:
             res = Reservoir(self.intrazonal_cap, seed)
             self.intrazonal_reservoirs[key] = res
         res.add(pair)
+
+    def add_endpoint_sample(self, key, item):
+        entry = self.endpoint_reservoirs.get(key)
+        if entry is None:
+            entry = [0, [], None]
+            self.endpoint_reservoirs[key] = entry
+        entry[0] += 1
+        items = entry[1]
+        if len(items) < self.endpoint_cap:
+            items.append(item)
+            return
+        if entry[2] is None:
+            entry[2] = _endpoint_seed(key)
+        # SplitMix64 step. A random.Random per pair would cost ~3 KB
+        # of state each; one int is plenty for reservoir draws.
+        entry[2] = (entry[2] + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        z = entry[2]
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        j = (z ^ (z >> 31)) % entry[0] + 1
+        if j <= self.endpoint_cap:
+            items[j - 1] = item
 
 
 def _classify_leg(counts, window, leg_type, oz, dz, o_xy, d_xy,
@@ -662,6 +718,15 @@ def _classify_leg(counts, window, leg_type, oz, dz, o_xy, d_xy,
                     (affine.apply(*o_xy), affine.apply(*d_xy)))
             else:
                 counts.intrazonal_bad_coords += 1
+        else:
+            category = "internal" if window == "peak" else "warmup"
+            if o_xy is not None and d_xy is not None:
+                flon, flat = affine.apply(*o_xy)
+                tlon, tlat = affine.apply(*d_xy)
+                counts.add_endpoint_sample(
+                    (category, moz, mdz), (flon, flat, tlon, tlat))
+            else:
+                counts.endpoint_missing_coords[category] += 1
     elif kind in ("EI", "IE"):
         if kind == "EI":
             ext = crossing_end(oz, o_xy, "entry")
@@ -678,6 +743,15 @@ def _classify_leg(counts, window, leg_type, oz, dz, o_xy, d_xy,
                 counts.skipped_bad_zone += 1
                 return kind, False
             row = ("IE", moz, ext[1], centroids[moz][0], ext[2])
+        category = "ei_ie" if window == "peak" else "ei_ie_warmup"
+        internal_xy = d_xy if kind == "EI" else o_xy
+        if internal_xy is None:
+            counts.endpoint_missing_coords[category] += 1
+        else:
+            lon, lat = affine.apply(*internal_xy)
+            item = ((None, None, lon, lat) if kind == "EI"
+                    else (lon, lat, None, None))
+            counts.add_endpoint_sample((category,) + row[1:], item)
         if window == "peak":
             counts.ei_ie_peak[row] += 1
         else:
@@ -689,11 +763,11 @@ def _classify_leg(counts, window, leg_type, oz, dz, o_xy, d_xy,
 
 
 def pass2_count(trips_dir, centroids, dropped, external, affine,
-                crossings, intrazonal_cap=100):
+                crossings, intrazonal_cap=100, endpoint_sample_cap=20):
     """Second streaming pass: emit outbound + return legs, classify,
     count. Departure profiles count the same legs as their OD
     distribution (minute = floor of departure)."""
-    counts = DemandCounts(intrazonal_cap)
+    counts = DemandCounts(intrazonal_cap, endpoint_sample_cap)
     for name in TRIP_FILES:
         path = os.path.join(trips_dir, name)
         st = {"rows": 0, "auto_driver": 0, "outbound_peak": 0,
@@ -894,6 +968,66 @@ def write_intrazonal_pairs(counts, path, lineterminator="\r\n"):
     return {"rows": len(rows)}
 
 
+def write_endpoint_samples(counts, path, lineterminator="\r\n"):
+    """Sampled real trip-end coords for interzonal II and EI/IE legs
+    (see module docstring). Pair leg counts come from the distribution
+    counters, so the weights of a pair sum to its exact leg count even
+    when some of its legs had missing coords and could not be
+    sampled. A pair whose legs all lack coords emits no rows."""
+    ei_legs = {}
+    for counter, category in ((counts.ei_ie_peak, "ei_ie"),
+                              (counts.ei_ie_warmup, "ei_ie_warmup")):
+        for (_direction, fz, tz, fn, tn), legs in counter.items():
+            key = (category, fz, tz, fn, tn)
+            ei_legs[key] = ei_legs.get(key, 0) + legs
+    order = {"internal": 0, "warmup": 1, "ei_ie": 2, "ei_ie_warmup": 3}
+    pairs = Counter()
+    n_rows = 0
+    # Streamed: on real data this file has over a million rows, and
+    # building them as a list first would dwarf the reservoirs.
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh, lineterminator=lineterminator)
+        w.writerow(["category", "from_zone_id", "to_zone_id",
+                    "from_node_id", "to_node_id", "from_lon", "from_lat",
+                    "to_lon", "to_lat", "weight"])
+        for key in sorted(counts.endpoint_reservoirs,
+                          key=lambda k: (order[k[0]], k[1:])):
+            items = counts.endpoint_reservoirs[key][1]
+            if not items:
+                continue
+            category = key[0]
+            pairs[category] += 1
+            if category == "internal":
+                pair_legs = counts.internal_peak[key[1:]]
+            elif category == "warmup":
+                pair_legs = counts.internal_warmup[key[1:]]
+            else:
+                pair_legs = ei_legs[key]
+            weight = repr(pair_legs / len(items))
+            if len(key) == 3:
+                fz, tz = key[1], key[2]
+                fn = tn = ""
+            else:
+                fz, tz, fn, tn = key[1:]
+            for flon, flat, tlon, tlat in items:
+                w.writerow([
+                    category, fz, tz, fn, tn,
+                    "" if flon is None else "%.7f" % flon,
+                    "" if flat is None else "%.7f" % flat,
+                    "" if tlon is None else "%.7f" % tlon,
+                    "" if tlat is None else "%.7f" % tlat,
+                    weight,
+                ])
+                n_rows += 1
+    missing = {category: counts.endpoint_missing_coords.get(category, 0)
+               for category in order}
+    return {"rows": n_rows, "cap": counts.endpoint_cap,
+            "pairs": {category: pairs.get(category, 0)
+                      for category in order},
+            "missing_coords": missing,
+            "missing_coords_total": sum(missing.values())}
+
+
 def write_zone_audit(counts, dropped, external, path,
                      lineterminator="\r\n"):
     """One row per mapped zone: 406..599 -> centroid, >=600 -> crossing
@@ -944,7 +1078,7 @@ def build_demand(trips_dir, node_path, crossings_path, ee_pairs_path,
                  demand_dir, audit_dir, ee_directed=False,
                  halbert_gate=276757, max_affine_rms_km=5.0,
                  reservoir_cap=400, intrazonal_cap=100,
-                 lineterminator="\r\n"):
+                 endpoint_sample_cap=20, lineterminator="\r\n"):
     """Run the full demand build. Writes distributions to demand_dir
     and manifest/audit to audit_dir; returns a summary dict with the
     exact leg counts per category (for the coordinator's agent-count
@@ -953,6 +1087,8 @@ def build_demand(trips_dir, node_path, crossings_path, ee_pairs_path,
     no distribution files are written (the manifest is also not
     written -- the exception message carries the numbers)."""
     t0 = time.time()
+    if endpoint_sample_cap < 1:
+        raise ValueError("endpoint_sample_cap must be at least 1")
     for label, path in (("nodes", node_path),
                         ("crossings", crossings_path),
                         ("ee-pairs", ee_pairs_path)):
@@ -980,7 +1116,8 @@ def build_demand(trips_dir, node_path, crossings_path, ee_pairs_path,
     dropped, external = build_zone_assignments(medians, affine,
                                                centroids, crossings)
     counts = pass2_count(trips_dir, centroids, dropped, external,
-                         affine, crossings, intrazonal_cap)
+                         affine, crossings, intrazonal_cap,
+                         endpoint_sample_cap)
 
     os.makedirs(demand_dir, exist_ok=True)
     os.makedirs(audit_dir, exist_ok=True)
@@ -1024,6 +1161,9 @@ def build_demand(trips_dir, node_path, crossings_path, ee_pairs_path,
     written["intrazonal_pairs"] = write_intrazonal_pairs(
         counts, os.path.join(demand_dir, "intrazonal_endpoint_pairs.csv"),
         lineterminator)
+    written["endpoint_samples"] = write_endpoint_samples(
+        counts, os.path.join(demand_dir, "endpoint_samples.csv"),
+        lineterminator)
     written["zone_audit"] = write_zone_audit(
         counts, dropped, external,
         os.path.join(audit_dir, "zone_mapping_audit.csv"),
@@ -1061,6 +1201,8 @@ def build_demand(trips_dir, node_path, crossings_path, ee_pairs_path,
                 if w == "warmup"),
         },
         "intrazonal_bad_coords": counts.intrazonal_bad_coords,
+        "endpoint_missing_coords":
+            written["endpoint_samples"]["missing_coords_total"],
         "fallback_mappings": counts.fallback_mappings,
         "skipped_bad_zone": counts.skipped_bad_zone,
         "written": written,
@@ -1184,6 +1326,12 @@ def _manifest_text(s, trips_dir, node_path, crossings_path, ee_pairs_path,
             % (key, w["legs"], w["rows"], w["share_sum"]))
     add("  intrazonal endpoint pairs sampled: %d rows"
         % s["written"]["intrazonal_pairs"]["rows"])
+    es = s["written"]["endpoint_samples"]
+    add("  endpoint samples (cap %d per OD pair): %d rows; pairs "
+        "covered internal %d, warmup %d, ei_ie %d, ei_ie_warmup %d"
+        % (es["cap"], es["rows"], es["pairs"]["internal"],
+           es["pairs"]["warmup"], es["pairs"]["ei_ie"],
+           es["pairs"]["ei_ie_warmup"]))
     za = s["written"]["zone_audit"]
     add("  zone mapping audit: %d rows (%d dropped-internal zones, "
         "%d external zones)"
@@ -1197,6 +1345,12 @@ def _manifest_text(s, trips_dir, node_path, crossings_path, ee_pairs_path,
         "%d" % s["fallback_mappings"])
     add("  intrazonal legs with bad endpoint coords (in distribution, "
         "not in endpoint-pair sample): %d" % s["intrazonal_bad_coords"])
+    mc = s["written"]["endpoint_samples"]["missing_coords"]
+    add("  interzonal/EI-IE legs with missing endpoint coords (in "
+        "distributions, not in endpoint samples): %d (internal %d, "
+        "warmup %d, ei_ie %d, ei_ie_warmup %d)"
+        % (s["endpoint_missing_coords"], mc["internal"], mc["warmup"],
+           mc["ei_ie"], mc["ei_ie_warmup"]))
     return "\n".join(lines) + "\n"
 
 
@@ -1229,6 +1383,9 @@ def main(argv=None):
                     help="fail if affine RMS residual exceeds this")
     ap.add_argument("--intrazonal-sample", type=int, default=100,
                     help="max sampled endpoint pairs per zone/window")
+    ap.add_argument("--endpoint-sample", type=int, default=20,
+                    help="max sampled endpoint pairs per interzonal "
+                         "OD pair (default 20)")
     args = ap.parse_args(argv)
     demand_dir = args.demand_dir or os.path.join(args.out_root, "demand")
     audit_dir = args.audit_dir or os.path.join(args.out_root, "audit")
@@ -1238,7 +1395,8 @@ def main(argv=None):
             demand_dir, audit_dir, ee_directed=args.ee_directed,
             halbert_gate=args.halbert_gate,
             max_affine_rms_km=args.max_affine_rms_km,
-            intrazonal_cap=args.intrazonal_sample)
+            intrazonal_cap=args.intrazonal_sample,
+            endpoint_sample_cap=args.endpoint_sample)
     except (FileNotFoundError, ValueError) as e:
         print("ERROR: %s" % e, file=sys.stderr)
         return 1
@@ -1251,6 +1409,9 @@ def main(argv=None):
           % (legs["warmup_II"], legs["warmup_EI_IE"]))
     print("  affine RMS %.4f km over %d zones"
           % (summary["affine"]["rms_km"], summary["affine"]["zones_used"]))
+    print("  endpoint samples: %d rows (%d legs missing coords)"
+          % (summary["written"]["endpoint_samples"]["rows"],
+             summary["endpoint_missing_coords"]))
     print("  manifest: %s" % summary["manifest_path"])
     return 0
 

@@ -183,6 +183,10 @@ def main(argv=None):
                     help="write into a non-empty output folder")
     ap.add_argument("--allow-zero-pairs", action="store_true",
                     help="accept OD pairs with no choice-set path")
+    ap.add_argument("--endpoint-max-distinct-per-pair", type=int,
+                    default=5,
+                    help="max distinct routes per connector pair "
+                         "(default 5; 0 = slots)")
     args = ap.parse_args(argv)
     t0 = time.time()
 
@@ -262,7 +266,8 @@ def main(argv=None):
     result = build_choice_sets.build_all(
         dirs["network"], dirs["demand"], dirs["choice_sets"],
         dirs["audit"], workers=args.workers,
-        ee_pairs_path=directed)
+        ee_pairs_path=directed,
+        endpoint_max_distinct=args.endpoint_max_distinct_per_pair)
     zero = len(result["coverage"]["zero"])
     log("choice sets: %d keys, zero-path pairs: %s"
         % (len(result["choice"]), zero))
