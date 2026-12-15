@@ -684,7 +684,7 @@ def sample_level(pool_file, seed, level, out_csv, n=None):
     return out_csv
 
 def generate_level(data_dir, dist_dir, seed, level, n_internal, n_ee,
-                   n_warmup, out_csv, out_weights_csv):
+                   n_warmup, out_csv, out_weights_csv, choice_dir=None):
     """Generate exactly the requested agent counts for one level into
     out_csv (agent file) and out_weights_csv (weights file), using
     agent_generation.py (built by the Phase 2 agent-creation layer;
@@ -701,6 +701,10 @@ def generate_level(data_dir, dist_dir, seed, level, n_internal, n_ee,
     """
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
+    # agent_generation only reads choice_sets.pkl from its data dir,
+    # so a subfolder layout (baltimore_files/choice_sets) is passed
+    # through as choice_dir; default keeps the flat layout.
+    choice_dir = choice_dir or data_dir
     total = n_internal + n_ee + n_warmup
     log("generating %d agents (internal %d, EE %d, warmup %d; seed %d, "
         "level %d) -> %s"
@@ -715,7 +719,7 @@ def generate_level(data_dir, dist_dir, seed, level, n_internal, n_ee,
                 "is missing next to wholerunner.py (expected at %s). "
                 "The agent-creation layer must be delivered before a "
                 "parametric run can proceed." % script)
-        cmd = [PY, script, "--data-dir", data_dir,
+        cmd = [PY, script, "--data-dir", choice_dir,
                "--dist-dir", dist_dir,
                "--n-internal", str(n_internal),
                "--n-ee", str(n_ee),
@@ -734,7 +738,7 @@ def generate_level(data_dir, dist_dir, seed, level, n_internal, n_ee,
     else:
         try:
             stats = agent_generation.generate_agents(
-                data_dir, dist_dir, n_internal, n_ee, n_warmup,
+                choice_dir, dist_dir, n_internal, n_ee, n_warmup,
                 seed, level, out_csv, out_weights_csv)
         except Exception as e:
             raise RuntimeError(
@@ -772,7 +776,7 @@ def count_csv_rows(path):
 # ----------------------------------------------------------------------
 def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
                   dta_settings_overrides=None, weights_csv=None,
-                  demand_window_start=None):
+                  demand_window_start=None, choice_sets_pkl=None):
     """Create temp/run_<pid>/<name>/ with a private DTALite_Files/ copy and
     the job's scripts. `scripts` is a list of (src_dir, filename) tuples;
     src_dir None means next to wholerunner.py, otherwise a subdir of HERE.
@@ -794,6 +798,16 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
     sandbox_data = os.path.join(sandbox, "DTALite_Files")
     log("%s: copying DTALite_Files -> sandbox ..." % name)
     shutil.copytree(data_dir, sandbox_data)
+
+    if choice_sets_pkl is not None:
+        # Subfolder layout: choice_sets.pkl lives outside the network
+        # folder, but every job reads DTALite_Files/choice_sets.pkl
+        # inside its sandbox, so inject it there (overwriting any
+        # stale copy the network folder may hold).
+        shutil.copy2(choice_sets_pkl,
+                     os.path.join(sandbox_data, "choice_sets.pkl"))
+        log("%s: injected choice_sets.pkl from %s"
+            % (name, choice_sets_pkl))
 
     if dta_settings_overrides:
         if HERE not in sys.path:
@@ -2220,7 +2234,8 @@ def _manifest_val(value):
 def write_run_manifest(results_root, args, tests, data_dir, status,
                        outcomes=None, agg_status=None, started=None,
                        ended=None, cmdline=None, pool_file=None,
-                       levels=None, sample_counts=None, gen_info=None):
+                       levels=None, sample_counts=None, gen_info=None,
+                       choice_dir=None):
     """Write (or rewrite) results/manifest.txt. Never raises."""
     try:
         agents, dep_min, dep_max, agent_ods = _manifest_agent_stats(
@@ -2228,7 +2243,8 @@ def write_run_manifest(results_root, args, tests, data_dir, status,
         demand_ods = _manifest_demand_od_cells(data_dir, args.network)
         links = _manifest_csv_rows(os.path.join(data_dir, "input_link.csv"))
         nodes = _manifest_csv_rows(os.path.join(data_dir, "input_node.csv"))
-        choice_src, choice_ods, choice_routes = _manifest_choice_set(data_dir)
+        choice_src, choice_ods, choice_routes = _manifest_choice_set(
+            choice_dir or data_dir)
         lines = []
         lines.append("Run manifest -- Tests 1-4 (wholerunner.py v2)")
         lines.append("status: %s" % status)
@@ -2866,6 +2882,14 @@ def parse_args(argv=None):
                     help="folder with the OD distribution and departure "
                          "profile CSVs for parametric mode (default: the "
                          "data dir).")
+    ap.add_argument("--choice-sets-dir", default=None,
+                    help="folder holding choice_sets.pkl when it lives "
+                         "outside --data-dir (subfolder layout: "
+                         "--data-dir baltimore_files/network "
+                         "--dist-dir baltimore_files/demand "
+                         "--choice-sets-dir baltimore_files/choice_sets). "
+                         "Default: choice_sets.pkl inside --data-dir, "
+                         "as before.")
     ap.add_argument("--test4-force-rerun", action="store_true",
                     help="Test 4: ignore existing results/test1/ outputs and "
                          "rerun Test 1 before validating")
@@ -2992,6 +3016,15 @@ def main(argv=None):
         print("ERROR: data dir not found: %s" % data_dir, file=sys.stderr)
         sys.exit(2)
 
+    choice_dir = (os.path.abspath(args.choice_sets_dir)
+                  if args.choice_sets_dir else None)
+    choice_sets_pkl = (os.path.join(choice_dir, "choice_sets.pkl")
+                       if choice_dir else None)
+    if choice_sets_pkl is not None and not os.path.isfile(choice_sets_pkl):
+        print("ERROR: choice set not found: %s" % choice_sets_pkl,
+              file=sys.stderr)
+        sys.exit(2)
+
     pool_file = (os.path.abspath(args.pool_file) if args.pool_file
                  else os.path.join(
                      data_dir, "input_agent.csv"
@@ -3092,7 +3125,8 @@ def main(argv=None):
                     n_warmup = int(round(args.warmup_scale * lv))
                 _, _, stats = generate_level(
                     data_dir, dist_dir, args.seed, lv,
-                    n_internal, n_ee, n_warmup, out_csv, out_w)
+                    n_internal, n_ee, n_warmup, out_csv, out_w,
+                    choice_dir=choice_dir)
                 samples[lv] = out_csv
                 weights_samples[lv] = out_w
                 total = n_internal + n_ee + n_warmup
@@ -3171,7 +3205,7 @@ def main(argv=None):
     write_run_manifest(results_root, args, tests, data_dir, "started",
                        None, None, _run_started, None, _run_cmdline,
                        pool_file, levels, sample_counts,
-                       gen_info=gen_info)
+                       gen_info=gen_info, choice_dir=choice_dir)
 
     # Fail fast if a sweep job's scripts are missing next to this file.
     for key, job in jobs.items():
@@ -3265,7 +3299,8 @@ def main(argv=None):
                                dta_settings_overrides=_overrides_for(
                                    job["level"]),
                                demand_window_start=_window_start_for(
-                                   job["level"]))
+                                   job["level"]),
+                               choice_sets_pkl=choice_sets_pkl)
             if job.get("ue_routes_src"):
                 shutil.copy2(job["ue_routes_src"],
                              os.path.join(sb, "ue_routes.csv"))
@@ -3357,7 +3392,8 @@ def main(argv=None):
                                    dta_settings_overrides=_overrides_for(
                                        job["level"]),
                                    demand_window_start=_window_start_for(
-                                       job["level"]))
+                                       job["level"]),
+                                   choice_sets_pkl=choice_sets_pkl)
             except Exception as e:
                 print("ERROR: sandbox setup failed for %s: %s"
                       % (key, e), file=sys.stderr)
@@ -3589,7 +3625,7 @@ def main(argv=None):
                        manifest_outcomes, agg_status,
                        _run_started, time.time(), _run_cmdline,
                        pool_file, levels, sample_counts,
-                       gen_info=gen_info)
+                       gen_info=gen_info, choice_dir=choice_dir)
     if failed:
         print("FAILED tests: %s" % failed, file=sys.stderr)
         sys.exit(1)

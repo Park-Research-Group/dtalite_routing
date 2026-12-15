@@ -17,17 +17,21 @@ Method (Halbert-style, per origin):
   Rounds continue until every destination from that origin has k paths
   (or a round cap is hit). Paths for crossing pairs that share the same
   (from_zone, to_zone) are unioned into one choice-set entry, because the
-  choice set is keyed by zone pair and EE agents take their from/to nodes
-  from the EE distribution row, not from the path endpoints.
+  choice set is keyed by zone pair. EE agents take their from/to nodes
+  from the sampled path's endpoints, not from the EE distribution row
+  (the distribution row's crossing nodes only affect sampling weight);
+  DTALite requires from/to to match the path's first/last nodes.
 
 Run from the phd-dtalite folder:
   python build_ee_choice_sets.py --src baltimore_base_input_files ^
       --pairs baltimore_base_input_files\\ee_od_pairs_crossing_level.csv ^
       --data-dir baltimore_files_full --k 5
 
-The script backs up choice_sets.pkl to choice_sets.pkl.bak before merging,
-writes the EE-only entries to ee_choice_sets.pkl in the data dir, and prints
-a summary. It never modifies the .mat file or any other input. Stdlib only.
+The script backs up choice_sets.pkl before merging (a timestamped
+backup every run, plus a plain choice_sets.pkl.bak the first time only --
+the pristine backup is never overwritten), writes the EE-only entries
+to ee_choice_sets.pkl in the data dir, and prints a summary. It never
+modifies the .mat file or any other input. Stdlib only.
 """
 
 import argparse
@@ -37,6 +41,7 @@ import math
 import os
 import pickle
 import sys
+import time
 from collections import defaultdict
 
 PENALTY = 1.5
@@ -267,6 +272,13 @@ def build_ee_choices(adj, link_cost, pairs, k):
                 break
             dist, parent = dijkstra(adj, penalized, origin, need)
             progressed = False
+            # Collect this round's used links first, then penalize each
+            # once: penalizing inside the per-destination loop
+            # multiplied the penalty for a link used by two
+            # destinations' paths in the same round (x1.5 then x1.5 =
+            # x2.25), so common initial links (the highway out of an
+            # origin) were penalized exponentially.
+            round_lids = set()
             for tn in need:
                 nodes, lids = reconstruct(parent, origin, tn)
                 if nodes is None:
@@ -281,7 +293,8 @@ def build_ee_choices(adj, link_cost, pairs, k):
                     chosen[tn].append((nodes, lids))
                 # Penalize this path's links (accepted or not) so the
                 # next round looks elsewhere.
-                _penalize(penalized, link_cost, lids)
+                round_lids.update(lids)
+            _penalize(penalized, link_cost, sorted(round_lids))
             if not progressed:
                 break
         # Guarantee at least one path per reachable destination: if a
@@ -348,6 +361,11 @@ def main(argv=None):
                     help="folder with input_link.csv and input_node.csv")
     ap.add_argument("--pairs", required=True,
                     help="crossing-level EE pairs CSV")
+    ap.add_argument("--directed", action="store_true",
+                    help="pairs CSV rows are already directed "
+                         "(entry node -> exit node, e.g. from "
+                         "find_ee_counterparts.py); do not expand each "
+                         "row into both directions")
     ap.add_argument("--data-dir", required=True,
                     help="folder with choice_sets.pkl (gets merged)")
     ap.add_argument("--k", type=int, default=5,
@@ -383,13 +401,16 @@ def main(argv=None):
     # the choice set needs paths in both directions. (v1 only generated
     # the single direction listed in the CSV, which left the reverse
     # directions without a choice set.)
-    directed = []
-    for (fz, fn, tz, tn) in pairs:
-        directed.append((fz, fn, tz, tn))
-        directed.append((tz, tn, fz, fn))
-    pairs = directed
-    log("EE pairs: %d undirected rows -> %d directed pairs"
-        % (n_undirected, len(pairs)))
+    if args.directed:
+        log("EE pairs: %d directed rows (no expansion)" % len(pairs))
+    else:
+        directed = []
+        for (fz, fn, tz, tn) in pairs:
+            directed.append((fz, fn, tz, tn))
+            directed.append((tz, tn, fz, fn))
+        pairs = directed
+        log("EE pairs: %d undirected rows -> %d directed pairs"
+            % (n_undirected, len(pairs)))
     # Validate that every EE endpoint node is in the network, and
     # report how many outgoing / incoming links each one has. An origin
     # with no outgoing links cannot start a path (Dijkstra finds
@@ -463,17 +484,50 @@ def main(argv=None):
         log("WARNING: %d EE zone pair(s) already in choice_sets.pkl; "
             "their EE paths will be appended"
             % len(overlap_keys))
-    bak_path = cs_path + ".bak"
-    with open(bak_path, "wb") as fh:
+    # Timestamped backup every run; the plain .bak is written only
+    # the first time and never overwritten, so the pristine 23,016-entry
+    # original is not lost on re-run (the old code overwrote .bak on
+    # every run, so a second run's backup was the first run's merged
+    # file).
+    ts_bak = cs_path + ".bak." + time.strftime("%Y%m%d-%H%M%S")
+    with open(ts_bak, "wb") as fh:
         pickle.dump(choice, fh, protocol=4)
-    log("backup of original choice_sets.pkl written to %s" % bak_path)
+    log("backup of choice_sets.pkl written to %s" % ts_bak)
+    bak_path = cs_path + ".bak"
+    if not os.path.exists(bak_path):
+        with open(bak_path, "wb") as fh:
+            pickle.dump(choice, fh, protocol=4)
+        log("pristine backup written to %s (kept; never overwritten)"
+            % bak_path)
+    else:
+        log("pristine backup %s already exists; kept (not overwritten)"
+            % bak_path)
     for key, paths in ee_choice.items():
         if key in choice:
             seen = {tuple(p) for p in choice[key]}
+            # Same 85% overlap rule as generation: an EE path that
+            # shares >85% of its links with an existing internal path
+            # is a near-duplicate and is not appended. (The old code
+            # only checked for exact duplicates, so a merged entry
+            # could contain near-duplicate paths.)
+            existing_links = [{(a, b) for a, b in zip(old, old[1:])}
+                              for old in choice[key]]
+            n_overlap_skipped = 0
             for p in paths:
-                if tuple(p) not in seen:
-                    choice[key].append(list(p))
-                    seen.add(tuple(p))
+                if tuple(p) in seen:
+                    continue
+                cand_links = {(a, b) for a, b in zip(p, p[1:])}
+                if cand_links and any(
+                        len(cand_links & old_links) / float(len(cand_links))
+                        > MAX_OVERLAP for old_links in existing_links):
+                    n_overlap_skipped += 1
+                    continue
+                choice[key].append(list(p))
+                seen.add(tuple(p))
+                existing_links.append(cand_links)
+            if n_overlap_skipped:
+                log("  %s: skipped %d EE path(s) overlapping >85%% with "
+                    "existing internal paths" % (key, n_overlap_skipped))
         else:
             choice[key] = [list(p) for p in paths]
     with open(cs_path, "wb") as fh:

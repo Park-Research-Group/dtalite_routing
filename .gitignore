@@ -4,6 +4,7 @@
 *.xlsx
 *.txt
 *.md
+*.png
 
 # Python
 __pycache__/
