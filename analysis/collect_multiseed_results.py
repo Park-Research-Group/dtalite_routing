@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Collect the multi-seed summary files into one zip, from the repo root.
 
-Run from the repo root (the directory containing wholerunner.py and the
-results_seed*/ results_multiseed/ folders):
+Run from the repo root (the directory containing Sioux_Falls_runner/ and
+the results_seed*/ results_multiseed/ folders):
 
-    python collect_multiseed_results.py
+    python analysis/collect_multiseed_results.py
 
 It finds every results_seed<seed>/ folder and results_multiseed/, pulls
 out the summary files the paper needs (per-seed summaries, emissions and

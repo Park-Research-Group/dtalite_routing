@@ -54,13 +54,17 @@ def _find_pysim():
     ImportError.
     """
     here = os.path.dirname(os.path.abspath(__file__))
-    tried = [here]
-    sys.path.insert(0, here)
-    try:
-        from pysim.run import run_loading
-        return run_loading
-    except ImportError:
-        pass
+    tried = []
+    # pysim/ may sit next to this script (sandbox) or one level up
+    # (repo root, above Sioux_Falls_runner/)
+    for cand in (here, os.path.dirname(here)):
+        tried.append(cand)
+        sys.path.insert(0, cand)
+        try:
+            from pysim.run import run_loading
+            return run_loading
+        except ImportError:
+            pass
     home = os.environ.get("PYSIM_HOME")
     if home:
         tried.append(os.path.abspath(home))

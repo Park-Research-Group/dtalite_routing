@@ -27,4 +27,6 @@ Run*/
 
 #Folders with starting information
 baltimore_files/
-baltimore*
+baltimore_files_old/
+baltimore_base_input_files/
+baltimore_distributions_old/

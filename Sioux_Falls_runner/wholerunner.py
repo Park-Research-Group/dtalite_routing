@@ -731,6 +731,9 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
     for dirname in ENGINE_DIRS:
         src = os.path.join(HERE, dirname)
         if not os.path.isdir(src):
+            # pysim/ lives at the repo root, one level above this folder
+            src = os.path.join(HERE, "..", dirname)
+        if not os.path.isdir(src):
             raise RuntimeError("required engine dir not found: %s" % src)
         shutil.copytree(src, os.path.join(sandbox, dirname))
     log("%s: sandbox ready (%s)" % (name, sandbox))
@@ -1827,7 +1830,10 @@ def run_aggregation(results_root, seed, network="siouxfalls", tracker=None):
         raise RuntimeError(
             "Test 2: nothing to aggregate (no bigloop dirs in %s)"
             % sweep_dir)
-    cmd = [PY, os.path.join(HERE, "mpr_aggregate.py"),
+    mpr_script = os.path.join(HERE, "..", "analysis", "mpr_aggregate.py")
+    if not os.path.isfile(mpr_script):
+        mpr_script = os.path.join(HERE, "mpr_aggregate.py")
+    cmd = [PY, mpr_script,
            "--input-dir", sweep_dir,
            "--ue-dir", ue_dir,
            "--seed", str(seed),

@@ -2,7 +2,7 @@
 """Aggregate wholerunner results across seeds (Track A paper).
 
 Reads the per-seed results dirs produced by
-    python wholerunner.py --tests 1-6 --seeds 42 43 44 --engine dtalite
+    python Sioux_Falls_runner/wholerunner.py --tests 1-6 --seeds 42 43 44 --engine dtalite
 and reports the mean and sample standard deviation (ddof=1) across
 seeds for the headline metrics: satisfaction and vehicle-hours for the
 guidance comparison (Tests 1-4), emissions, delay, and the Test 5

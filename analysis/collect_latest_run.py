@@ -46,7 +46,9 @@ import zipfile
 try:
     import congestion
 except ImportError:  # allow running from another directory
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "..", "Sioux_Falls_runner"))
     import congestion
 
 SEED_RE = re.compile(r"^(.*)_seed(\d+)$")
