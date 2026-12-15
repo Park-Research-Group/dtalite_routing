@@ -80,6 +80,22 @@ Zone centroids come from input_node.csv (the node whose zone_id is
 the zone; exactly one per zone is expected) unless --centroids points
 at a zone_id,node_id CSV, which then wins.
 
+Centroid connector repair: some centroid nodes cannot start or end a
+path at all (no outgoing resp. incoming usable links -- one-way
+centroid connectors), and a few are unreachable even with links in
+both directions (2026-12-15 real-data run: destination zones 125 and
+174, centroid nodes 127862 and 109288, unreachable from everywhere;
+348 internal pairs whose origin centroid had no outgoing links).
+For internal/warmup/EI/IE tasks, a centroid that cannot start (resp.
+end) a path is replaced by the nearest node that can, within
+--centroid-repair-max-mi (default 2.0 mi; beyond that the centroid is
+left alone and flagged). Pairs still pathless after that get up to
+three retries with the next-nearest substitute for their centroid
+endpoint. Healthy centroids are never changed, EE crossing nodes are
+never substituted here (that is find_ee_counterparts.py's job), and
+every substitution is recorded in audit/centroid_substitutions.csv
+and in the coverage report.
+
 Outputs:
   choice_sets/choice_sets.pkl     {(oz, dz): [[nodes], ...]} merged
                                   over all categories (protocol 4,
@@ -88,6 +104,7 @@ Outputs:
   audit/choice_set_coverage_report.txt
   audit/choice_set_coverage.csv   one row per category
   audit/choice_set_zero_pairs.csv every requested pair with no path
+  audit/centroid_substitutions.csv every centroid connector repair
 
 Zone-key collisions: if two categories (or two crossings) share one
 (oz, dz) key -- EE/EI/IE crossing zones are ordinary zone ids, so
@@ -123,6 +140,9 @@ from collections import Counter, defaultdict
 PENALTY = 1.5
 MAX_OVERLAP = 0.85
 DEFAULT_K = 5
+# Centroid connector repair: substitutes must lie within this many
+# miles of the centroid they replace (see module docstring).
+CENTROID_REPAIR_MAX_MI = 2.0
 
 # Same default speeds as build_ee_choice_sets.py (mph by link type,
 # used when free_speed is missing or unusable).
@@ -268,6 +288,99 @@ def load_centroid_csv(path):
     if not out:
         raise ValueError("no centroids in %s" % path)
     return out
+
+
+# ----------------------------------------------------------------------
+# Centroid connector repair
+# ----------------------------------------------------------------------
+
+def _dist_mi(a, b):
+    return math.hypot((a[0] - b[0]) * 53.0, (a[1] - b[1]) * 69.0)
+
+
+def _in_nodes(adj):
+    out = set()
+    for nbrs in adj.values():
+        for (v, _c, _l) in nbrs:
+            out.add(v)
+    return out
+
+
+def nearest_usable_nodes(coords, adj, point, need_outgoing,
+                         exclude=(), limit=5):
+    """Nearest nodes to a (lon, lat) point that can start a path
+    (outgoing links) or end one (incoming links), nearest first.
+    Returns [(dist_mi, node_id), ...], at most limit entries.
+    Brute force over usable nodes: called only for the handful of
+    broken centroids, so no grid index is needed."""
+    usable = set(adj) if need_outgoing else _in_nodes(adj)
+    excluded = set(exclude)
+    scored = []
+    for nid in usable:
+        if nid in excluded:
+            continue
+        xy = coords.get(nid)
+        if xy is None or point is None:
+            continue
+        scored.append((_dist_mi(point, xy), nid))
+    scored.sort()
+    return scored[:limit]
+
+
+def repair_centroids(centroids, coords, adj,
+                     max_mi=CENTROID_REPAIR_MAX_MI):
+    """Substitute nodes for centroids that cannot start/end a path.
+
+    Returns (origin_nodes, dest_nodes, substitutions, notes):
+    origin_nodes/dest_nodes map zone -> node to use as origin resp.
+    destination (only zones that changed are present; callers fall
+    back to the centroid itself). substitutions is a list of audit
+    dicts, notes human-readable lines for the coverage report.
+    A centroid with no usable substitute within max_mi is left
+    unchanged and flagged in notes, never silently moved farther.
+    """
+    in_nodes = _in_nodes(adj)
+    origin_nodes = {}
+    dest_nodes = {}
+    substitutions = []
+    notes = []
+    for zid in sorted(centroids):
+        node = centroids[zid]
+        point = coords.get(node)
+        for direction, usable, target in (
+                ("origin", node in adj, origin_nodes),
+                ("destination", node in in_nodes, dest_nodes)):
+            if usable:
+                continue
+            cands = nearest_usable_nodes(
+                coords, adj, point, direction == "origin",
+                exclude=(node,), limit=1)
+            if cands and cands[0][0] <= max_mi:
+                dist, sub = cands[0]
+                target[zid] = sub
+                substitutions.append({
+                    "zone": zid, "direction": direction,
+                    "centroid_node": node, "substitute_node": sub,
+                    "dist_mi": round(dist, 3),
+                    "reason": "centroid has no %s links" % (
+                        "outgoing" if direction == "origin"
+                        else "incoming")})
+                notes.append(
+                    "centroid repair: zone %d %s node %d has no %s "
+                    "links; using node %d (%.2f mi away)"
+                    % (zid, direction, node,
+                       "outgoing" if direction == "origin"
+                       else "incoming", sub, dist))
+            else:
+                nearest = ("%.2f mi" % cands[0][0]) if cands else "none"
+                notes.append(
+                    "centroid repair FLAGGED: zone %d %s node %d has "
+                    "no %s links and no usable substitute within "
+                    "%.1f mi (nearest: %s); left unchanged"
+                    % (zid, direction, node,
+                       "outgoing" if direction == "origin"
+                       else "incoming", max_mi, nearest))
+    return origin_nodes, dest_nodes, substitutions, notes
 
 
 # ----------------------------------------------------------------------
@@ -457,8 +570,15 @@ class TaskCollector(object):
     coordinates). Those are kept as zero-path records so the
     coverage report lists them instead of dropping them silently."""
 
-    def __init__(self, centroids, k):
+    def __init__(self, centroids, k, origin_nodes=None,
+                 dest_nodes=None):
         self.centroids = centroids
+        # Centroid connector repair substitutes, zone -> node, for
+        # centroids that cannot start resp. end a path. Applied to
+        # every non-EE task whose endpoint is the zone centroid
+        # (looked up or written explicitly in the node column).
+        self.origin_nodes = origin_nodes or {}
+        self.dest_nodes = dest_nodes or {}
         self.k = k
         self.tasks = {}          # key -> Task
         self.zero = []           # dicts: category, oz, dz, nodes, reason
@@ -496,10 +616,19 @@ class TaskCollector(object):
                               "unparseable zone ids")
                 continue
             fn, tn = _node_pair(row)
+            explicit_fn, explicit_tn = fn, tn
             if fn is None and not nodes_required:
                 fn = self.centroids.get(oz)
             if tn is None and not nodes_required:
                 tn = self.centroids.get(dz)
+            if category != "ee":
+                # Centroid connector repair. EE endpoints are
+                # crossing nodes chosen by find_ee_counterparts.py
+                # and are never substituted here.
+                if fn is not None and fn == self.centroids.get(oz):
+                    fn = self.origin_nodes.get(oz, fn)
+                if tn is not None and tn == self.centroids.get(dz):
+                    tn = self.dest_nodes.get(dz, tn)
             if fn is None or tn is None:
                 if oz == dz and not nodes_required:
                     reason = ("intrazonal pair without endpoint nodes; "
@@ -510,6 +639,13 @@ class TaskCollector(object):
                     reason = "no centroid node for zone %s" % (
                         oz if fn is None else dz)
                 self.add_zero(category, oz, dz, fn, tn, reason)
+                continue
+            if (oz == dz and not nodes_required
+                    and (explicit_fn is None or explicit_tn is None)):
+                # Diagonal distribution row: paths come from the
+                # intrazonal endpoint samples, not centroid ->
+                # centroid (repaired or not). Not a zero-path
+                # failure.
                 continue
             if fn == tn:
                 if oz == dz and not nodes_required:
@@ -662,11 +798,14 @@ def add_intrazonal_samples(collector, path, coords, adj,
 def collect_tasks(demand_dir, audit_dir, centroids, coords, adj, k,
                   intrazonal_endpoint_pairs=5,
                   intrazonal_paths_per_pair=1, snap_max_mi=1.0,
-                  ee_pairs_path=None, extra_pairs=()):
+                  ee_pairs_path=None, extra_pairs=(),
+                  origin_nodes=None, dest_nodes=None):
     """Find and read every demand file that exists. Returns the
     TaskCollector. extra_pairs is a list of (category, path) generic
-    pair CSVs (from_zone_id, to_zone_id, from_node_id, to_node_id)."""
-    collector = TaskCollector(centroids, k)
+    pair CSVs (from_zone_id, to_zone_id, from_node_id, to_node_id).
+    origin_nodes/dest_nodes are centroid connector repair
+    substitutes from repair_centroids()."""
+    collector = TaskCollector(centroids, k, origin_nodes, dest_nodes)
 
     def maybe(name):
         path = os.path.join(demand_dir, name)
@@ -995,6 +1134,130 @@ def write_coverage(audit_dir, tasks, zero_records, choice, ee_choice,
             "zero_path": zero_path}
 
 
+def retry_zero_centroid_tasks(adj, link_cost, tasks, choice, stats,
+                              centroids, origin_nodes, dest_nodes,
+                              coords, k, max_rounds, workers,
+                              max_paths_per_key, max_mi, progress=True):
+    """Retry pathless non-EE/intrazonal tasks with substitute
+    centroid endpoints.
+
+    Covers centroids that have links in both directions yet are
+    unreachable (destination zones 125/174 on the 2026-12-15 run):
+    the pre-pass repair cannot see those, only the failed paths
+    can. Each round advances the destination substitute to the
+    next-nearest usable node (origin substitute once destination
+    candidates run out), up to three rounds. Mutates the tasks'
+    endpoints and n_paths, unions any paths found into choice, and
+    returns (substitutions, notes) for the audit trail. Tasks whose
+    endpoints are not zone centroids (crossing entry/exit nodes)
+    are never touched.
+    """
+    substitutions = []
+    notes = []
+    tried = {}   # (zone, direction) -> set of nodes already used
+
+    def endpoint_zone(task, direction):
+        if direction == "origin":
+            zone, node = task.oz, task.from_node
+            known = {centroids.get(zone), origin_nodes.get(zone)}
+        else:
+            zone, node = task.dz, task.to_node
+            known = {centroids.get(zone), dest_nodes.get(zone)}
+        known.discard(None)
+        known |= tried.get((zone, direction), set())
+        return zone if node in known else None
+
+    def next_substitute(zone, direction):
+        centroid = centroids.get(zone)
+        point = coords.get(centroid)
+        if point is None:
+            return None, None
+        exclude = {centroid} | tried.get((zone, direction), set())
+        cands = nearest_usable_nodes(
+            coords, adj, point, direction == "origin",
+            exclude=exclude, limit=1)
+        if cands and cands[0][0] <= max_mi:
+            return cands[0][1], cands[0][0]
+        return None, None
+
+    for round_no in range(1, 4):
+        zero = [t for t in tasks if t.n_paths == 0
+                and not t.categories <= {"ee", "intrazonal"}]
+        if not zero:
+            break
+        retry = []
+        for task in zero:
+            # Destination first (the 125/174 pattern), origin once
+            # destination substitutes are exhausted or inapplicable.
+            moved = False
+            for direction in ("destination", "origin"):
+                zone = endpoint_zone(task, direction)
+                if zone is None:
+                    continue
+                sub, dist = next_substitute(zone, direction)
+                if sub is None:
+                    continue
+                old = (task.to_node if direction == "destination"
+                       else task.from_node)
+                tried.setdefault((zone, direction), set()).add(old)
+                tried[(zone, direction)].add(sub)
+                if direction == "destination":
+                    task.to_node = sub
+                else:
+                    task.from_node = sub
+                substitutions.append({
+                    "zone": zone, "direction": direction,
+                    "centroid_node": centroids.get(zone),
+                    "substitute_node": sub,
+                    "dist_mi": round(dist, 3),
+                    "reason": "retry round %d after zero path "
+                              "(replaced node %d)" % (round_no, old)})
+                notes.append(
+                    "centroid repair retry %d: zone %d %s node %d "
+                    "-> node %d (%.2f mi from centroid) for pair "
+                    "(%d, %d)" % (round_no, zone, direction, old,
+                                  sub, dist, task.oz, task.dz))
+                moved = True
+                break
+            if moved:
+                task.zero_reason = ""
+                retry.append(task)
+        if not retry:
+            break
+        if progress:
+            log("centroid repair retry %d: %d zero-path task(s) with "
+                "substitute endpoints" % (round_no, len(retry)))
+        found, _ee, retry_stats = build_choice_sets(
+            adj, link_cost, retry, k=k, max_rounds=max_rounds,
+            workers=workers, max_paths_per_key=max_paths_per_key,
+            progress=progress)
+        for key, paths in found.items():
+            _union_paths(choice.setdefault(key, []), paths,
+                         max_paths_per_key)
+        stats["dijkstra_runs"] += retry_stats["dijkstra_runs"]
+        stats["seconds"] += retry_stats["seconds"]
+    covered = set()
+    for paths in choice.values():
+        for nodes in paths:
+            covered.update(zip(nodes, nodes[1:]))
+    stats["covered_links"] = covered
+    return substitutions, notes
+
+
+def write_centroid_substitutions(audit_dir, substitutions):
+    os.makedirs(audit_dir, exist_ok=True)
+    path = os.path.join(audit_dir, "centroid_substitutions.csv")
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh, lineterminator="\r\n")
+        w.writerow(["zone", "direction", "centroid_node",
+                    "substitute_node", "dist_mi", "reason"])
+        for rec in substitutions:
+            w.writerow([rec["zone"], rec["direction"],
+                        rec["centroid_node"], rec["substitute_node"],
+                        rec["dist_mi"], rec["reason"]])
+    return path
+
+
 # ----------------------------------------------------------------------
 # Top level
 # ----------------------------------------------------------------------
@@ -1003,7 +1266,8 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
               k=DEFAULT_K, workers=1, max_rounds=0,
               intrazonal_endpoint_pairs=5, intrazonal_paths_per_pair=1,
               snap_max_mi=1.0, ee_pairs_path=None, centroids_path=None,
-              extra_pairs=(), max_paths_per_key=0, progress=True):
+              extra_pairs=(), max_paths_per_key=0, progress=True,
+              centroid_repair_max_mi=CENTROID_REPAIR_MAX_MI):
     """Read network + demand, build, write pickles and coverage.
 
     Returns a result dict (choice, ee_choice, coverage, stats,
@@ -1033,12 +1297,20 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
             % (link_stats["rows"], link_stats["usable_edges"],
                link_stats["skipped"], len(centroids), len(coords)))
 
+    origin_nodes, dest_nodes, substitutions, repair_notes = \
+        repair_centroids(centroids, coords, adj,
+                         max_mi=centroid_repair_max_mi)
+    if progress:
+        for note in repair_notes:
+            log(note)
     collector = collect_tasks(
         demand_dir, audit_dir, centroids, coords, adj, k,
         intrazonal_endpoint_pairs=intrazonal_endpoint_pairs,
         intrazonal_paths_per_pair=intrazonal_paths_per_pair,
         snap_max_mi=snap_max_mi, ee_pairs_path=ee_pairs_path,
-        extra_pairs=extra_pairs)
+        extra_pairs=extra_pairs, origin_nodes=origin_nodes,
+        dest_nodes=dest_nodes)
+    collector.notes = repair_notes + collector.notes
     tasks = list(collector.tasks.values())
     if not tasks and not collector.zero:
         raise ValueError(
@@ -1056,6 +1328,18 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
         adj, link_cost, tasks, k=k, max_rounds=max_rounds,
         workers=workers, max_paths_per_key=max_paths_per_key,
         progress=progress)
+
+    retry_subs, retry_notes = retry_zero_centroid_tasks(
+        adj, link_cost, tasks, choice, stats, centroids,
+        origin_nodes, dest_nodes, coords, k, max_rounds, workers,
+        max_paths_per_key, centroid_repair_max_mi,
+        progress=progress)
+    substitutions = substitutions + retry_subs
+    collector.notes.extend(retry_notes)
+    if progress:
+        for note in retry_notes:
+            log(note)
+    write_centroid_substitutions(audit_dir, substitutions)
 
     os.makedirs(choice_dir, exist_ok=True)
     choice_path = os.path.join(choice_dir, "choice_sets.pkl")
@@ -1086,7 +1370,8 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
     return {"choice": choice, "ee_choice": ee_choice, "tasks": tasks,
             "coverage": coverage, "stats": stats,
             "link_stats": link_stats, "choice_path": choice_path,
-            "ee_path": ee_path, "notes": collector.notes}
+            "ee_path": ee_path, "notes": collector.notes,
+            "centroid_substitutions": substitutions}
 
 
 def main(argv=None):
@@ -1138,6 +1423,11 @@ def main(argv=None):
     ap.add_argument("--max-paths-per-key", type=int, default=0,
                     help="cap paths in one merged zone-pair entry "
                          "(default 0 = no cap, as in the EE union)")
+    ap.add_argument("--centroid-repair-max-mi", type=float,
+                    default=CENTROID_REPAIR_MAX_MI,
+                    help="max distance for a substitute node when a "
+                         "zone centroid cannot start/end a path "
+                         "(default 2.0 mi)")
     ap.add_argument("--allow-zero-pairs", action="store_true",
                     help="exit 0 even if some requested pairs got "
                          "zero paths (default: exit 3)")
@@ -1173,7 +1463,8 @@ def main(argv=None):
             intrazonal_paths_per_pair=args.intrazonal_paths_per_pair,
             snap_max_mi=args.snap_max_mi, ee_pairs_path=args.ee_pairs,
             centroids_path=args.centroids, extra_pairs=extra_pairs,
-            max_paths_per_key=args.max_paths_per_key)
+            max_paths_per_key=args.max_paths_per_key,
+            centroid_repair_max_mi=args.centroid_repair_max_mi)
     except (ValueError, OSError) as e:
         print("[choice] ERROR: %s" % e, file=sys.stderr)
         return 1

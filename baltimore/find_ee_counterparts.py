@@ -12,8 +12,16 @@ highway corridors and leaves others with no EE at all.
 
 This script gives every crossing BOTH an entry node and an exit node:
 the original node where it already has the needed capability, otherwise
-the nearest boundary node on the same road with the missing capability
-(the other carriageway's endpoint). It writes:
+a boundary node with the missing capability (the other carriageway's
+endpoint). Counterpart candidates are ranked pure endpoint first (a
+node with highway links in the needed direction only), then same road
+name, then distance. Pure-endpoint-first matters: on the 2026-12-15
+real-data run the two crossings whose entry counterpart was a
+non-endpoint mid-highway node (NE3 I-95 Express Toll Lanes node
+131406, W1 MD-32 node 92789) produced all 21 zero-path EE pairs,
+because paths could not leave those nodes toward the rest of the
+network. A pure endpoint on a differently named road (the JFK
+mainline, the Patuxent Freeway) is the correct entry. It writes:
 
   ee_crossings_entry_exit.csv   one row per crossing
   ee_od_pairs_directed.csv      158 directed pairs using entry -> exit
@@ -165,28 +173,38 @@ def main(argv=None):
                 if d > args.radius_mi:
                     continue
                 same_road = bool(names & road_names(cand))
-                # A true carriageway endpoint has highway links in one
-                # direction only; prefer those over mid-highway nodes.
+                # A true carriageway endpoint has highway links in
+                # one direction only. Pure endpoints outrank same-road
+                # non-endpoints: a mid-highway node can have the
+                # needed direction on paper yet no usable path into
+                # the rest of the network (NE3/W1, 2026-12-15).
                 c_enter, c_exit = capability(cand)
                 endpoint = c_enter != c_exit
-                cands.append((0 if same_road else 1,
-                              0 if endpoint else 1, d, cand))
+                cands.append((0 if endpoint else 1,
+                              0 if same_road else 1, d, cand))
             cands.sort()
             print("  needs %s counterpart: %d candidate(s) within %.1f mi"
                   % (need, len(cands), args.radius_mi))
-            for _sr, _ep, d, cand in cands[:5]:
+            for _ep, _sr, d, cand in cands[:5]:
                 print("    node %d  %.2f mi  roads=%s  out_hw=%d in_hw=%d"
-                      "  out_all=%d in_all=%d"
+                      "  out_all=%d in_all=%d%s"
                       % (cand, d,
                          ", ".join(sorted(road_names(cand))) or "(unnamed)",
                          len(out_hw.get(cand, [])), len(in_hw.get(cand, [])),
-                         out_all[cand], in_all[cand]))
+                         out_all[cand], in_all[cand],
+                         "  [pure endpoint]" if not _ep else ""))
             if not cands:
                 problems.append("%s: no %s counterpart within %.1f mi"
                                 % (cid, need, args.radius_mi))
                 continue
             chosen = cands[0][3]
             cp_dist = "%.2f" % cands[0][2]
+            print("  chose %s counterpart node %d (%s, %s road, %.2f mi)"
+                  % (need, chosen,
+                     "pure endpoint" if not cands[0][0]
+                     else "NON-endpoint (no pure endpoint in radius)",
+                     "same" if not cands[0][1] else "different",
+                     cands[0][2]))
             if need == "entry":
                 entry, entry_src = chosen, "counterpart"
             else:
