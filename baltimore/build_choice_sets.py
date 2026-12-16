@@ -1117,7 +1117,15 @@ def add_intrazonal_samples(collector, path, coords, adj,
         resolved.sort(key=lambda e: (-e[2],
                                      e[0] if e[0] is not None else -1,
                                      e[1] if e[1] is not None else -1))
-        for fn, tn, _w in resolved[:endpoint_pairs]:
+        # Keep scanning past unusable pairs until endpoint_pairs
+        # usable tasks are collected: taking the top endpoint_pairs
+        # first and then discarding snap failures / same-node pairs
+        # left heavy diagonal zones (266, 267, 223, ...) with zero
+        # intrazonal paths, dropping ~4.4% of peak demand.
+        kept_zone = 0
+        for fn, tn, _w in resolved:
+            if kept_zone >= endpoint_pairs:
+                break
             if fn is None or tn is None:
                 collector.add_zero(
                     "intrazonal", zid, zid, fn, tn,
@@ -1134,6 +1142,47 @@ def add_intrazonal_samples(collector, path, coords, adj,
                               k_target=paths_per_pair,
                               kind="intrazonal", record=record)
                 n_kept += 1
+                kept_zone += 1
+        if kept_zone == 0:
+            # Diagonal rescue: a zone whose sampled pairs all failed
+            # to snap (or snapped to one node) would otherwise lose
+            # its entire intrazonal demand to renormalization.
+            # Re-snap its coordinates with a wider radius and keep
+            # the first usable distinct pairs, audited in notes.
+            rescue_from = snap_nodes(
+                coords, adj,
+                [p if (p is not None and p[0] is not None
+                       and p[1] is not None) else None
+                 for p in need_from], True, snap_max_mi * 5.0)
+            rescue_to = snap_nodes(
+                coords, adj,
+                [p if (p is not None and p[0] is not None
+                       and p[1] is not None) else None
+                 for p in need_to], False, snap_max_mi * 5.0)
+            order = sorted(range(len(entries)),
+                           key=lambda i: -entries[i][3])
+            for idx in order:
+                if kept_zone >= endpoint_pairs:
+                    break
+                fn = entries[idx][1]
+                tn = entries[idx][2]
+                if fn is None:
+                    fn = rescue_from[idx]
+                if tn is None:
+                    tn = rescue_to[idx]
+                if fn is None or tn is None or fn == tn:
+                    continue
+                record = collector.pair_record(zid, zid, fn, tn)
+                record.categories.add("intrazonal")
+                collector.add("intrazonal", zid, zid, fn, tn,
+                              k_target=paths_per_pair,
+                              kind="intrazonal", record=record)
+                n_kept += 1
+                kept_zone += 1
+            collector.notes.append(
+                "intrazonal zone %d: diagonal rescue at %.1f mi "
+                "snap kept %d endpoint pair(s)"
+                % (zid, snap_max_mi * 5.0, kept_zone))
         dropped = len(resolved) - min(len(resolved), endpoint_pairs)
         if dropped > 0:
             collector.notes.append(
