@@ -21,6 +21,15 @@ Inputs (all in dist_dir unless --data-dir holds them):
       minute, share  (empirical departure histogram, minutes 960-1019).
   choice_sets.pkl (in data_dir, the converter's format):
       {(origin_zone, dest_zone): [[node ids], ...]}  (k paths per OD).
+      Used for the internal and warmup groups only.
+  ee_choice_sets.pkl (same format; searched in data_dir, dist_dir,
+      and ../choice_sets relative to each, or given explicitly via
+      ee_choice_sets_path / --ee-choice-sets):
+      EE routes keyed by (origin_zone, dest_zone). Required when
+      n_ee > 0: EE pairs are filtered and generated against this
+      file, never against the internal choice_sets.pkl (the rebuild
+      writes EE routes only here, so filtering EE against the
+      internal pickle dropped every EE pair).
 
 Outputs (written to out_agent_csv / out_weights_csv, CRLF):
   input_agent.csv -- the 15 converter columns, in the converter's order:
@@ -35,8 +44,10 @@ Agent groups (counts are exact; OD counts match the shares in
 expectation, not exactly):
   internal peak  N agents, departures 1020-1079 (empirical profile).
       Agent IDs 1..N. from/to nodes from the chosen path (first/last).
-  EE             E agents, departures uniform 1020-1080 (peak hour
-                 only -- see EE_WINDOW note below).
+  EE             E agents, departures uniform over the EE window:
+                 960-1080 when the simulation window is widened
+                 (warmup present, or ee_window_widened=True), else
+                 1020-1080 peak hour only (see EE_WINDOW note).
       Agent IDs 60,000,001... (Halbert's EE band, >= 60,000,000).
       from/to nodes from the sampled path's first/last nodes (like
       internal/warmup). The EE distribution row's crossing nodes only
@@ -101,16 +112,18 @@ WARMUP_ID_BASE = 70000000
 # Departure windows (minutes since midnight).
 INTERNAL_WINDOW = (1020.0, 1080.0)   # 5:00-6:00 PM peak hour
 WARMUP_WINDOW = (960.0, 1020.0)      # 4:00-5:00 PM warmup hour
-EE_WINDOW = (1020.0, 1080.0)        # EE departs in the peak hour only.
-# NOTE: EE used to span 960-1080 (both hours), but the converter
-# writes DTASettings with simulation_start_time_in_min=1020 and
-# demand_loading_start_time_in_min=1020 (Halbert used 900-1200).
-# Agents departing before 1020 are outside the simulation window,
-# and DTALite exits early with empty output (Test 2 failed in ~1
-# min at the first DTALite call, 43 s in, no LinkMOE). So EE is
-# restricted to 1020-1080 until the simulation window is widened
-# to 960. The full 960-1080 EE preload (and warmup, which also
-# departs 960-1019) needs that window widening as a follow-up.
+EE_WINDOW = (1020.0, 1080.0)        # EE peak-hour-only window.
+EE_WINDOW_WIDENED = (960.0, 1080.0)  # EE spans warmup + peak hours.
+# EE conceptually spans 960-1080 (both hours). It was restricted to
+# 1020-1080 while DTASettings started the simulation at 1020, because
+# agents departing before the window start made DTALite exit early
+# with empty output (Test 2). The runner now widens the simulation
+# and demand-loading windows to 960 whenever warmup agents are
+# present, so generate_agents uses EE_WINDOW_WIDENED when n_warmup > 0
+# (or when ee_window_widened=True is passed explicitly) and the
+# peak-hour EE_WINDOW otherwise. Callers that widen the window by
+# other means must pass ee_window_widened=True; callers that must
+# keep EE in the peak hour despite warmup pass False.
 
 SHARE_TOL = 1e-6
 
@@ -162,7 +175,8 @@ def read_od_distribution(path):
     bad row, or shares that do not sum to 1.0 (within SHARE_TOL)."""
     if not os.path.isfile(path):
         raise FileNotFoundError("OD distribution not found: %s" % path)
-    rows = []
+    merged = {}
+    n_rows = 0
     with open(path, newline="", encoding="utf-8-sig") as fh:
         for row in csv.DictReader(fh):
             oz = _parse_int(row.get("from_zone_id"))
@@ -172,9 +186,17 @@ def read_od_distribution(path):
                 raise ValueError("bad row in %s: %r" % (path, row))
             if share < 0:
                 raise ValueError("negative share in %s: %r" % (path, row))
-            rows.append((oz, dz, share))
-    if not rows:
+            # Merge duplicate (oz, dz) rows by summing shares: sampling
+            # was unaffected, but kept/dropped pair counts in the logs
+            # counted rows, not pairs, and were misleading.
+            merged[(oz, dz)] = merged.get((oz, dz), 0.0) + share
+            n_rows += 1
+    if not merged:
         raise ValueError("OD distribution is empty: %s" % path)
+    if n_rows > len(merged):
+        log("OD distribution %s: merged %d duplicate row(s) into %d "
+            "OD pair(s)" % (path, n_rows - len(merged), len(merged)))
+    rows = [(oz, dz, share) for (oz, dz), share in merged.items()]
     total = sum(s for _, _, s in rows)
     if abs(total - 1.0) > SHARE_TOL:
         raise ValueError("OD distribution shares sum to %.12g, not 1.0: %s"
@@ -292,14 +314,40 @@ def load_choice_sets(path):
     return cleaned
 
 
+def _find_ee_choice_sets(data_dir, dist_dir, explicit_path=None):
+    """Locate ee_choice_sets.pkl. Search order: explicit path, then
+    data_dir, dist_dir, and ../choice_sets relative to each (the
+    rebuild layout is baltimore_files/{network,demand,choice_sets},
+    and the runner passes data_dir=.../network, dist_dir=.../demand,
+    so ../choice_sets from either finds it). Returns the path or
+    None."""
+    candidates = []
+    if explicit_path:
+        candidates.append(explicit_path)
+    for base in (data_dir, dist_dir):
+        if base:
+            candidates.append(os.path.join(base, "ee_choice_sets.pkl"))
+            candidates.append(os.path.join(
+                os.path.dirname(os.path.abspath(base)), "choice_sets",
+                "ee_choice_sets.pkl"))
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
 def _filter_to_choice_set(dist, choice, label):
     """Drop distribution rows whose OD has no choice set, then
     renormalize the surviving shares to sum to 1.0. Returns
-    (filtered_rows, n_dropped). A row is kept only if its OD is in
-    `choice` and has at least one non-empty path. Raises if nothing
-    survives (the caller cannot generate agents for that group)."""
+    (filtered_rows, n_dropped, dropped_share), where dropped_share
+    is the fraction of the group's demand mass dropped (and thus
+    redistributed onto surviving pairs by renormalization). A row is
+    kept only if its OD is in `choice` and has at least one
+    non-empty path. Raises if nothing survives (the caller cannot
+    generate agents for that group)."""
     kept = []
     dropped = 0
+    dropped_share = 0.0
     for row in dist:
         od = (row[0], row[1])
         paths = choice.get(od)
@@ -308,6 +356,7 @@ def _filter_to_choice_set(dist, choice, label):
         # also guards a choice set loaded by another path.
         if not paths or not any(p and len(p) >= 2 for p in paths):
             dropped += 1
+            dropped_share += row[-1]
             continue
         kept.append(row)
     if not kept:
@@ -321,10 +370,18 @@ def _filter_to_choice_set(dist, choice, label):
                          % (label, total))
     renorm = [(r[:-1] + (r[-1] / total,)) for r in kept]
     if dropped:
+        # Always report the dropped demand mass, not just the pair
+        # count: a few heavy dropped pairs silently shift real demand
+        # onto surviving pairs. Warn loudly above 0.1% of the group.
         log("%s: dropped %d OD pair(s) with no choice set "
-            "(%d kept, shares renormalized)"
-            % (label, dropped, len(kept)))
-    return renorm, dropped
+            "(%d kept, %.4f%% of demand dropped and redistributed, "
+            "shares renormalized)"
+            % (label, dropped, len(kept), 100.0 * dropped_share))
+        if dropped_share > 0.001:
+            log("WARNING: %s dropped demand share %.4f%% exceeds "
+                "0.1%%; surviving OD pairs absorb this demand"
+                % (label, 100.0 * dropped_share))
+    return renorm, dropped, dropped_share
 
 
 def _derive_rng(seed, level):
@@ -334,15 +391,30 @@ def _derive_rng(seed, level):
     return random.Random(int(seed) * 1000003 + int(level))
 
 
+# Path-string cache keyed by id(path). Choice-set slot duplicates are
+# the same list objects from the pickle, so most agents hit the cache
+# instead of re-joining. The path object itself is kept in the value
+# so its id cannot be reused by a different list while cached. Paths
+# are never mutated after load_choice_sets, so the cached string is
+# always the string _path_string would rebuild.
+_PATH_STRING_CACHE = {}
+
+
 def _path_string(nodes):
     """Node list -> "n1;n2;...;nK;" (the pipeline's path format)."""
-    return ";".join(str(int(n)) for n in nodes) + ";"
+    key = id(nodes)
+    hit = _PATH_STRING_CACHE.get(key)
+    if hit is not None and hit[0] is nodes:
+        return hit[1]
+    text = ";".join(str(int(n)) for n in nodes) + ";"
+    _PATH_STRING_CACHE[key] = (nodes, text)
+    return text
 
 
 def _generate_group(rng, units, shares, n, choice, dep_minutes, dep_shares,
                     id_base, use_unit_nodes=False, window=None):
     """Generate n agents for one group. Returns a list of agent rows
-    (dicts keyed by AGENT_COLUMNS) plus the matching weight prefs.
+    (tuples in AGENT_COLUMNS order) plus the matching weight prefs.
 
     units: the sampling units for this group. For internal/warmup a
         unit is an OD pair (oz, dz); for EE a unit is a full row
@@ -411,29 +483,19 @@ def _generate_group(rng, units, shares, n, choice, dep_minutes, dep_shares,
         else:
             from_node, to_node = int(path[0]), int(path[-1])
         agent_id = id_base + i + 1
-        rows.append({
-            "agent_id": agent_id,
-            "tour_id": agent_id,
-            "from_zone_id": od[0],
-            "to_zone_id": od[1],
-            "from_origin_node_id": from_node,
-            "to_destination_node_id": to_node,
-            "departure_time_in_min": dep,
-            "demand_type": DEF_DEMAND_TYPE,
-            "PCE": DEF_PCE,
-            "information_type": DEF_INFORMATION_TYPE,
-            "vehicle_age": DEF_VEHICLE_AGE,
-            "path_node_sequence": _path_string(path),
-            "vehicle_type": DEF_VEHICLE_TYPE,
-            "pricing_type": DEF_PRICING_TYPE,
-            "value_of_time": DEF_VALUE_OF_TIME,
-        })
+        rows.append((
+            agent_id, agent_id, od[0], od[1], from_node, to_node,
+            dep, DEF_DEMAND_TYPE, DEF_PCE, DEF_INFORMATION_TYPE,
+            DEF_VEHICLE_AGE, _path_string(path), DEF_VEHICLE_TYPE,
+            DEF_PRICING_TYPE, DEF_VALUE_OF_TIME,
+        ))
         prefs.append(pref)
     return rows, prefs
 
 
 def generate_agents(data_dir, dist_dir, n_internal, n_ee, n_warmup,
-                    seed, level, out_agent_csv, out_weights_csv):
+                    seed, level, out_agent_csv, out_weights_csv,
+                    ee_choice_sets_path=None, ee_window_widened=None):
     """Generate the agent + weights files for one demand level.
 
     data_dir: folder with choice_sets.pkl.
@@ -442,6 +504,14 @@ def generate_agents(data_dir, dist_dir, n_internal, n_ee, n_warmup,
         (any may be 0 except that at least one group must be > 0).
     seed, level: drive the single RNG (see _derive_rng).
     out_agent_csv / out_weights_csv: output paths (CRLF).
+    ee_choice_sets_path: explicit ee_choice_sets.pkl path. When None,
+        the file is searched next to data_dir/dist_dir (see
+        _find_ee_choice_sets). Required when n_ee > 0; EE pairs are
+        never filtered against the internal choice_sets.pkl.
+    ee_window_widened: True -> EE departures uniform 960-1080;
+        False -> uniform 1020-1080; None (default) -> widened iff
+        n_warmup > 0, matching the runner, which widens the
+        simulation window to 960 exactly when warmup is present.
 
     Returns a stats dict: counts per group, OD pairs kept/dropped per
     group, and the departure windows actually used. Raises
@@ -460,97 +530,143 @@ def generate_agents(data_dir, dist_dir, n_internal, n_ee, n_warmup,
     rng = _derive_rng(seed, level)
     stats = {"level": int(level), "seed": int(seed),
              "choice_set_ods": len(choice)}
-    all_rows = []
-    all_prefs = []
-
-    # --- internal peak (1020-1079, empirical profile) ---
-    if n_internal > 0:
-        dist = read_od_distribution(
-            os.path.join(dist_dir, "internal_od_distribution.csv"))
-        prof = read_departure_profile(
-            os.path.join(dist_dir, "internal_departure_profile.csv"),
-            expected_range=(1020, 1079))
-        dist, dropped = _filter_to_choice_set(dist, choice, "internal")
-        units = [(o, d) for o, d, _ in dist]
-        shares = [s for _, _, s in dist]
-        minutes = [m for m, _ in prof]
-        mshares = [s for _, s in prof]
-        rows, prefs = _generate_group(
-            rng, units, shares, n_internal, choice, minutes, mshares,
-            id_base=0)
-        all_rows.extend(rows)
-        all_prefs.extend(prefs)
-        stats["internal"] = {"n": n_internal, "ods_kept": len(dist),
-                             "ods_dropped": dropped}
-        log("internal: %d agents, %d OD pairs (%d dropped, no choice set)"
-            % (n_internal, len(dist), dropped))
-    else:
-        stats["internal"] = {"n": 0, "ods_kept": 0, "ods_dropped": 0}
-
-    # --- EE (1020-1080, uniform departures; peak hour only) ---
-    if n_ee > 0:
-        dist = read_ee_distribution(
-            os.path.join(dist_dir, "ee_od_distribution.csv"))
-        dist, dropped = _filter_to_choice_set(dist, choice, "EE")
-        units = [(o, d, fn, tn) for o, d, fn, tn, _ in dist]
-        shares = [s for *_, s in dist]
-        rows, prefs = _generate_group(
-            rng, units, shares, n_ee, choice, None, None,
-            id_base=EE_ID_BASE, use_unit_nodes=False, window=EE_WINDOW)
-        all_rows.extend(rows)
-        all_prefs.extend(prefs)
-        stats["ee"] = {"n": n_ee, "ods_kept": len(dist),
-                       "ods_dropped": dropped}
-        log("EE: %d agents, %d directed OD pairs (%d dropped, "
-            "no choice set)" % (n_ee, len(dist), dropped))
-    else:
-        stats["ee"] = {"n": 0, "ods_kept": 0, "ods_dropped": 0}
-
-    # --- warmup (960-1019, empirical profile) ---
-    if n_warmup > 0:
-        dist = read_od_distribution(
-            os.path.join(dist_dir, "warmup_od_distribution.csv"))
-        prof = read_departure_profile(
-            os.path.join(dist_dir, "warmup_departure_profile.csv"),
-            expected_range=(960, 1019))
-        dist, dropped = _filter_to_choice_set(dist, choice, "warmup")
-        units = [(o, d) for o, d, _ in dist]
-        shares = [s for _, _, s in dist]
-        minutes = [m for m, _ in prof]
-        mshares = [s for _, s in prof]
-        rows, prefs = _generate_group(
-            rng, units, shares, n_warmup, choice, minutes, mshares,
-            id_base=WARMUP_ID_BASE)
-        all_rows.extend(rows)
-        all_prefs.extend(prefs)
-        stats["warmup"] = {"n": n_warmup, "ods_kept": len(dist),
-                           "ods_dropped": dropped}
-        log("warmup: %d agents, %d OD pairs (%d dropped, no choice set)"
-            % (n_warmup, len(dist), dropped))
-    else:
-        stats["warmup"] = {"n": 0, "ods_kept": 0, "ods_dropped": 0}
-
-    # --- write outputs (only after all groups generated) ---
+    total = 0
+    # Stream each group to temp files as it generates (1.77M dict rows
+    # in RAM was several GB); rename into place only after every group
+    # succeeds, preserving the writes-nothing-on-failure contract.
     for path in (out_agent_csv, out_weights_csv):
         parent = os.path.dirname(os.path.abspath(path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-    with open(out_agent_csv, "w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=AGENT_COLUMNS,
-                           lineterminator="\r\n")
-        w.writeheader()
-        for r in all_rows:
-            out = dict(r)
-            out["departure_time_in_min"] = "%.6f" % r["departure_time_in_min"]
-            w.writerow(out)
-    with open(out_weights_csv, "w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh, lineterminator="\r\n")
-        w.writerow(["agent_id", "pref"])
-        for r, pref in zip(all_rows, all_prefs):
-            w.writerow([r["agent_id"], pref])
-    stats["total"] = len(all_rows)
+    tmp_agent = out_agent_csv + ".tmp"
+    tmp_weights = out_weights_csv + ".tmp"
+    agent_fh = open(tmp_agent, "w", newline="", encoding="utf-8")
+    weights_fh = open(tmp_weights, "w", newline="", encoding="utf-8")
+    agent_w = csv.writer(agent_fh, lineterminator="\r\n")
+    weights_w = csv.writer(weights_fh, lineterminator="\r\n")
+    agent_w.writerow(AGENT_COLUMNS)
+    weights_w.writerow(["agent_id", "pref"])
+    dep_col = AGENT_COLUMNS.index("departure_time_in_min")
+
+    def _write_group(rows, prefs):
+        for r, pref in zip(rows, prefs):
+            agent_w.writerow(
+                r[:dep_col] + ("%.6f" % r[dep_col],) + r[dep_col + 1:])
+            weights_w.writerow([r[0], pref])
+        return len(rows)
+
+    try:
+
+        # --- internal peak (1020-1079, empirical profile) ---
+        if n_internal > 0:
+            dist = read_od_distribution(
+                os.path.join(dist_dir, "internal_od_distribution.csv"))
+            prof = read_departure_profile(
+                os.path.join(dist_dir, "internal_departure_profile.csv"),
+                expected_range=(1020, 1079))
+            dist, dropped, dropped_share = _filter_to_choice_set(
+                dist, choice, "internal")
+            units = [(o, d) for o, d, _ in dist]
+            shares = [s for _, _, s in dist]
+            minutes = [m for m, _ in prof]
+            mshares = [s for _, s in prof]
+            rows, prefs = _generate_group(
+                rng, units, shares, n_internal, choice, minutes, mshares,
+                id_base=0)
+            total += _write_group(rows, prefs)
+            stats["internal"] = {"n": n_internal, "ods_kept": len(dist),
+                                 "ods_dropped": dropped,
+                                 "dropped_share": dropped_share}
+            log("internal: %d agents, %d OD pairs (%d dropped, no choice set)"
+                % (n_internal, len(dist), dropped))
+        else:
+            stats["internal"] = {"n": 0, "ods_kept": 0, "ods_dropped": 0,
+                           "dropped_share": 0.0}
+
+        # --- EE (uniform departures; window per ee_window_widened) ---
+        if n_ee > 0:
+            ee_path = _find_ee_choice_sets(data_dir, dist_dir,
+                                           ee_choice_sets_path)
+            if ee_path is None:
+                raise FileNotFoundError(
+                    "EE choice set not found (n_ee=%d): looked for "
+                    "ee_choice_sets.pkl in %s, %s, and ../choice_sets "
+                    "relative to each. EE routes live only in "
+                    "ee_choice_sets.pkl; refusing to filter EE pairs "
+                    "against the internal choice_sets.pkl, which drops "
+                    "every EE pair. Pass ee_choice_sets_path / "
+                    "--ee-choice-sets if it lives elsewhere."
+                    % (n_ee, data_dir, dist_dir))
+            ee_choice = load_choice_sets(ee_path)
+            log("EE: loaded %d EE OD pair(s) from %s"
+                % (len(ee_choice), ee_path))
+            widened = (n_warmup > 0) if ee_window_widened is None \
+                else bool(ee_window_widened)
+            ee_window = EE_WINDOW_WIDENED if widened else EE_WINDOW
+            dist = read_ee_distribution(
+                os.path.join(dist_dir, "ee_od_distribution.csv"))
+            dist, dropped, dropped_share = _filter_to_choice_set(
+                dist, ee_choice, "EE")
+            units = [(o, d, fn, tn) for o, d, fn, tn, _ in dist]
+            shares = [s for *_, s in dist]
+            rows, prefs = _generate_group(
+                rng, units, shares, n_ee, ee_choice, None, None,
+                id_base=EE_ID_BASE, use_unit_nodes=False, window=ee_window)
+            total += _write_group(rows, prefs)
+            stats["ee"] = {"n": n_ee, "ods_kept": len(dist),
+                           "ods_dropped": dropped,
+                           "dropped_share": dropped_share,
+                           "window": ee_window,
+                           "choice_sets_path": ee_path}
+            log("EE: %d agents, %d directed OD pairs (%d dropped, "
+                "no choice set), departures uniform %.0f-%.0f"
+                % (n_ee, len(dist), dropped, ee_window[0], ee_window[1]))
+        else:
+            stats["ee"] = {"n": 0, "ods_kept": 0, "ods_dropped": 0,
+                           "dropped_share": 0.0}
+
+        # --- warmup (960-1019, empirical profile) ---
+        if n_warmup > 0:
+            dist = read_od_distribution(
+                os.path.join(dist_dir, "warmup_od_distribution.csv"))
+            prof = read_departure_profile(
+                os.path.join(dist_dir, "warmup_departure_profile.csv"),
+                expected_range=(960, 1019))
+            dist, dropped, dropped_share = _filter_to_choice_set(
+                dist, choice, "warmup")
+            units = [(o, d) for o, d, _ in dist]
+            shares = [s for _, _, s in dist]
+            minutes = [m for m, _ in prof]
+            mshares = [s for _, s in prof]
+            rows, prefs = _generate_group(
+                rng, units, shares, n_warmup, choice, minutes, mshares,
+                id_base=WARMUP_ID_BASE)
+            total += _write_group(rows, prefs)
+            stats["warmup"] = {"n": n_warmup, "ods_kept": len(dist),
+                               "ods_dropped": dropped,
+                               "dropped_share": dropped_share}
+            log("warmup: %d agents, %d OD pairs (%d dropped, no choice set)"
+                % (n_warmup, len(dist), dropped))
+        else:
+            stats["warmup"] = {"n": 0, "ods_kept": 0, "ods_dropped": 0,
+                           "dropped_share": 0.0}
+
+    except BaseException:
+        agent_fh.close()
+        weights_fh.close()
+        for tmp in (tmp_agent, tmp_weights):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise
+    agent_fh.close()
+    weights_fh.close()
+    os.replace(tmp_agent, out_agent_csv)
+    os.replace(tmp_weights, out_weights_csv)
+    stats["total"] = total
     log("wrote %s (%d agents) and %s"
-        % (out_agent_csv, len(all_rows), out_weights_csv))
+        % (out_agent_csv, total, out_weights_csv))
     return stats
 
 
@@ -565,7 +681,18 @@ def main(argv=None):
     ap.add_argument("--n-internal", type=int, default=0,
                     help="internal peak agents (departures 1020-1079)")
     ap.add_argument("--n-ee", type=int, default=0,
-                    help="EE agents (departures uniform 1020-1080)")
+                    help="EE agents (departures uniform over the EE "
+                         "window; see --ee-window)")
+    ap.add_argument("--ee-choice-sets", default=None,
+                    help="path to ee_choice_sets.pkl (default: search "
+                         "data-dir, dist-dir, and ../choice_sets)")
+    ap.add_argument("--ee-window", choices=("auto", "peak", "widened"),
+                    default="auto",
+                    help="EE departure window: auto = 960-1080 when "
+                         "warmup agents are present else 1020-1080; "
+                         "peak = 1020-1080; widened = 960-1080 "
+                         "(requires the simulation window widened "
+                         "to 960)")
     ap.add_argument("--n-warmup", type=int, default=0,
                     help="warmup agents (departures 960-1019)")
     ap.add_argument("--seed", type=int, default=42,
@@ -579,10 +706,14 @@ def main(argv=None):
                     help="output agent_weights.csv path")
     args = ap.parse_args(argv)
     try:
+        widened = {"auto": None, "peak": False,
+                   "widened": True}[args.ee_window]
         stats = generate_agents(
             args.data_dir, args.dist_dir, args.n_internal, args.n_ee,
             args.n_warmup, args.seed, args.level,
-            args.out_agent, args.out_weights)
+            args.out_agent, args.out_weights,
+            ee_choice_sets_path=args.ee_choice_sets,
+            ee_window_widened=widened)
     except (FileNotFoundError, ValueError) as e:
         print("ERROR: %s" % e, file=sys.stderr)
         return 1

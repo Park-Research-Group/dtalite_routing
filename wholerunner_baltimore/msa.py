@@ -6,7 +6,7 @@ import subprocess
 
 from assignment import assignment, comassignment, sanitize_dtalite_outputs
 try:
-    from progress import get_pbar, dtalite_kwargs, kill_dtalite_leftovers, dtalite_timeout, check_dtalite_outputs
+    from progress import get_pbar, dtalite_kwargs, kill_dtalite_leftovers, dtalite_timeout, check_dtalite_outputs, clear_stale_outputs, run_dtalite_call
     _HAS_PROGRESS = True
 except ImportError:
     _HAS_PROGRESS = False
@@ -21,7 +21,7 @@ except ImportError:
         return {}
     def dtalite_timeout():
         return 900
-    def check_dtalite_outputs(label, log_path):
+    def check_dtalite_outputs(label, log_path, since=None):
             """Fail loud when DTALite exits 0 but leaves empty outputs.
             DTALite's g_ProgramStop() exits 0 mid-assignment, so a zero exit
             code does NOT mean the run completed: the step-0 truncation leaves
@@ -38,6 +38,23 @@ except ImportError:
                         "early -- see %s for the exe's own stop message."
                         % (_name, label, log_path)
                     )
+
+
+    def clear_stale_outputs(data_dir="DTALite_Files"):
+        import glob as _glob
+        for _p in _glob.glob(os.path.join(data_dir, "output_*.csv")):
+            try:
+                os.remove(_p)
+            except OSError:
+                pass
+    def run_dtalite_call(cmd, cwd=None, timeout=None, stdout=None,
+                         stderr=None):
+        # Fallback without progress.py: direct child only. On timeout
+        # subprocess.run kills the child; grandchildren may linger,
+        # but never kill by image name (sibling jobs share the box).
+        return subprocess.run(cmd, cwd=cwd, check=True,
+                              stdin=subprocess.DEVNULL, timeout=timeout,
+                              stdout=stdout, stderr=stderr)
 
 import numpy as np
 
@@ -585,14 +602,26 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
         _k_max = max(len(_v) for _v in _choice_dict.values())
         choiceset = np.empty((len(_od_list), _k_max), dtype=object)
         _rl = []
+        # Optimization (result-identical): join each distinct path once;
+        # duplicate slots (multiplicity encoding) share the same string
+        # object instead of rebuilding an identical string per slot.
+        _joined_paths = {}
         for _ri, (_oz, _dz) in enumerate(_od_list):
             _paths = _choice_dict[(_oz, _dz)]
             for _ci, _path in enumerate(_paths):
-                choiceset[_ri, _ci] = ';'.join(str(_n) for _n in _path)
+                _key = tuple(_path)
+                _joined = _joined_paths.get(_key)
+                if _joined is None:
+                    _joined = ';'.join(str(_n) for _n in _path)
+                    _joined_paths[_key] = _joined
+                choiceset[_ri, _ci] = _joined
                 _rl.append([_oz, _dz, 1, _ci, _ri])
             for _ci in range(len(_paths), _k_max):
                 choiceset[_ri, _ci] = None
         routelocation = np.array(_rl)
+        # The matrix holds every string now; _choice_dict (the full
+        # unpickled path lists) is not referenced again in this run.
+        del _choice_dict, _od_list, _joined_paths
     else:
         mat = loadmat('DTALite_Files/choice set no overlap try.mat', simplify_cells = True)
 
@@ -737,6 +766,12 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
     # per-iteration runtime) without waiting for convergence.
     _max_itr = int(os.environ.get("DTALITE_MSA_MAX_ITR", "18"))
     _max_itr = max(1, min(18, _max_itr))
+    # Optimization caches (result-identical): see normalize_route_path
+    # and normalize_choiceset_slot below. Defined before the iteration
+    # loop so entries persist across iterations and the predict/actual
+    # phases, which reuse the last iteration's definitions.
+    _normalize_slot_cache = {}
+    _normalize_str_cache = {}
     for itr in range(1, _max_itr + 1):
 
         _pbar.set_description(f"Bigloop {bigloop} itr {itr}/18")
@@ -804,7 +839,7 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
 
 
 
-        def normalize_route_path(raw_path):
+        def _normalize_route_path_uncached(raw_path):
 
             """
 
@@ -925,6 +960,33 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
 
 
 
+
+        def normalize_route_path(raw_path):
+            # Optimization (result-identical): normalization is a pure
+            # function of the raw string, so memoize it, including
+            # invalid strings -> (None, None). Non-str inputs (None,
+            # arrays, NaN) go straight through uncached. Callers only
+            # read the returned node list ([0]/[-1]); never mutate it.
+            if isinstance(raw_path, str):
+                _cached = _normalize_str_cache.get(raw_path)
+                if _cached is None:
+                    _cached = _normalize_route_path_uncached(raw_path)
+                    _normalize_str_cache[raw_path] = _cached
+                return _cached
+            return _normalize_route_path_uncached(raw_path)
+
+        def normalize_choiceset_slot(od_index, route_index):
+            # Optimization (result-identical): lazy per-(OD row, slot)
+            # cache. The choiceset never changes during a run, so a
+            # slot's normalized result, valid or (None, None), is fixed.
+            _key = (od_index, route_index)
+            _cached = _normalize_slot_cache.get(_key)
+            if _cached is None:
+                _cached = normalize_route_path(
+                    choiceset[od_index, route_index])
+                _normalize_slot_cache[_key] = _cached
+            return _cached
+
         # =====================================================
 
         # Put each agent's selected path in inputagent
@@ -960,11 +1022,8 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
 
                 continue
 
-            selected_path, nodes = normalize_route_path(
-
-                choiceset[od_index, route_index]
-
-            )
+            selected_path, nodes = normalize_choiceset_slot(
+                od_index, route_index)
 
             if selected_path is None:
 
@@ -1006,6 +1065,7 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
 
         _dt_t0 = time.time()
         _call_log = "DTALite_Files/dtalite_itr%d.log" % itr
+        clear_stale_outputs("DTALite_Files")
         if _engine == "pysim":
             with open(_call_log, "w") as _lf:
                 _engine_mod.run_pysim(
@@ -1014,17 +1074,16 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
         else:
             try:
                 with open(_call_log, "w") as _lf:
-                    subprocess.run(
-                        [r"DTALite_Files/DTALite.exe"], cwd = 'DTALite_Files', check = True,
-                        stdin=subprocess.DEVNULL, timeout=dtalite_timeout(),
+                    run_dtalite_call(
+                        [r"DTALite_Files/DTALite.exe"], cwd = 'DTALite_Files',
+                        timeout=dtalite_timeout(),
                         stdout=_lf, stderr=subprocess.STDOUT,
                     )
             except subprocess.TimeoutExpired:
-                kill_dtalite_leftovers()
                 raise RuntimeError(
                     f"DTALite.exe timed out after {dtalite_timeout()}s (bigloop={bigloop}, itr={itr})")
         print(f"  [timing] DTALite call took {time.time() - _dt_t0:.1f}s (itr={itr})", flush=True)
-        check_dtalite_outputs("bigloop %d itr %d" % (bigloop, itr), _call_log)
+        check_dtalite_outputs("bigloop %d itr %d" % (bigloop, itr), _call_log, since=_dt_t0)
         _pbar.update(1)
 
         sanitize_dtalite_outputs()
@@ -1199,7 +1258,8 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
         _p = choiceset[
             int(pre_choice[j]), int(pre_rposition[j])
         ]
-        _norm, _norm_nodes = normalize_route_path(_p)
+        _norm, _norm_nodes = normalize_choiceset_slot(
+            int(pre_choice[j]), int(pre_rposition[j]))
         if _norm is not None:
             inputagent[j][11] = _norm
             inputagent[j][4] = _norm_nodes[0]
@@ -1220,6 +1280,7 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
 
     _dt_t0 = time.time()
     _call_log = "DTALite_Files/dtalite_predict.log"
+    clear_stale_outputs("DTALite_Files")
     if _engine == "pysim":
         with open(_call_log, "w") as _lf:
             _engine_mod.run_pysim(
@@ -1228,17 +1289,16 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
     else:
         try:
             with open(_call_log, "w") as _lf:
-                subprocess.run(
-                    [r"DTALite_Files/DTALite.exe"], cwd = 'DTALite_Files', check = True,
-                    stdin=subprocess.DEVNULL, timeout=dtalite_timeout(),
+                run_dtalite_call(
+                    [r"DTALite_Files/DTALite.exe"], cwd = 'DTALite_Files',
+                    timeout=dtalite_timeout(),
                     stdout=_lf, stderr=subprocess.STDOUT,
                 )
         except subprocess.TimeoutExpired:
-            kill_dtalite_leftovers()
             raise RuntimeError(
                 f"DTALite.exe timed out after {dtalite_timeout()}s (bigloop={bigloop}, phase=predict)")
     print(f"  [timing] DTALite call took {time.time() - _dt_t0:.1f}s (phase=predict)", flush=True)
-    check_dtalite_outputs("bigloop %d predict" % bigloop, _call_log)
+    check_dtalite_outputs("bigloop %d predict" % bigloop, _call_log, since=_dt_t0)
 
     sanitize_dtalite_outputs()
 
@@ -1340,7 +1400,8 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
         _p = choiceset[
             int(com_choice[_k]), int(com_rposition[_k])
         ]
-        _norm, _norm_nodes = normalize_route_path(_p)
+        _norm, _norm_nodes = normalize_choiceset_slot(
+            int(com_choice[_k]), int(com_rposition[_k]))
         if _norm is not None:
             inputagent[_row][11] = _norm
             inputagent[_row][4] = _norm_nodes[0]
@@ -1361,6 +1422,7 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
 
     _dt_t0 = time.time()
     _call_log = "DTALite_Files/dtalite_actual.log"
+    clear_stale_outputs("DTALite_Files")
     if _engine == "pysim":
         with open(_call_log, "w") as _lf:
             _engine_mod.run_pysim(
@@ -1369,17 +1431,16 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
     else:
         try:
             with open(_call_log, "w") as _lf:
-                subprocess.run(
-                    [r"DTALite_Files/DTALite.exe"], cwd = 'DTALite_Files', check = True,
-                    stdin=subprocess.DEVNULL, timeout=dtalite_timeout(),
+                run_dtalite_call(
+                    [r"DTALite_Files/DTALite.exe"], cwd = 'DTALite_Files',
+                    timeout=dtalite_timeout(),
                     stdout=_lf, stderr=subprocess.STDOUT,
                 )
         except subprocess.TimeoutExpired:
-            kill_dtalite_leftovers()
             raise RuntimeError(
                 f"DTALite.exe timed out after {dtalite_timeout()}s (bigloop={bigloop}, phase=actual)")
     print(f"  [timing] DTALite call took {time.time() - _dt_t0:.1f}s (phase=actual)", flush=True)
-    check_dtalite_outputs("bigloop %d actual" % bigloop, _call_log)
+    check_dtalite_outputs("bigloop %d actual" % bigloop, _call_log, since=_dt_t0)
 
     sanitize_dtalite_outputs()
 

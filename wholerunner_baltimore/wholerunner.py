@@ -204,7 +204,11 @@ METHOD_DIRS = {"proposed": "proposed", "realtime_1min": "rt1",
 SUMMARY_COLUMNS = ["seed", "test", "level", "method", "mpr",
                    "satisfaction", "veh_hrs", "delay", "energy", "co2",
                    "nox", "co", "hc", "linkvol_acc", "max_vc", "p95_vc",
-                   "over_cap", "heavy"]
+                   "over_cap", "heavy",
+                   # Appended 2026-12-15 (fix fleet): existing columns
+                   # keep name/order; scope/completion columns follow.
+                   "status", "n_internal", "n_ee", "n_warmup",
+                   "completed_internal"]
 
 # Bigloop result files collected for Proposed jobs: the 9 result CSVs
 # ({b}UOinfor/predict/actual x agent/LinkMOE/LinkTDMOE).
@@ -765,15 +769,70 @@ def generate_level(data_dir, dist_dir, seed, level, n_internal, n_ee,
 
 
 def count_csv_rows(path):
-    """Data-row count of a CSV file (header excluded)."""
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        rows = list(csv.reader(f))
-    return max(0, len(rows) - 1)
+    """Data-row count of a CSV file (header excluded), streamed.
+
+    Counts newline-terminated lines in binary chunks; never loads the
+    file (agent CSVs are ~1.3 GB at Baltimore scale). A final line
+    without a trailing newline still counts."""
+    n = 0
+    last = b""
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            n += chunk.count(b"\n")
+            last = chunk[-1:]
+    if last and last != b"\n":
+        n += 1
+    return max(0, n - 1)
 
 
 # ----------------------------------------------------------------------
 # Sandbox setup (fail-fast: any error here aborts before anything runs)
 # ----------------------------------------------------------------------
+# Files inside DTALite_Files that jobs or setup patch/overwrite IN
+# PLACE. These must be real copies in the sandbox, never hardlinks:
+# writing through a hardlink would corrupt the source data dir.
+# Audit (2026-12-15): setup patches DTASettings.txt and
+# input_demand_file_list.csv; injection overwrites
+# input_agent_initial.csv and agent_weights.csv; msa.py / msa_ue.py /
+# scenarios_ue.py write DTALite_Files/input_agent.csv every iteration;
+# DTALite writes/truncates output_*.csv. Everything else in the data
+# dir (links, nodes, zones, choice_sets.pkl, SiouxFalls_net.xlsx,
+# DTALite.exe, optional_* inputs) is only read.
+_SANDBOX_MUTABLE_FILES = frozenset((
+    "DTASettings.txt", "input_demand_file_list.csv",
+    "input_agent.csv", "input_agent_initial.csv",
+    "agent_weights.csv"))
+
+
+def _link_or_copy(src, dst):
+    """Hardlink src to dst when possible, else copy2. Identical bytes
+    either way; hardlinking the ~1 GB choice-set pickle and 150 MB
+    link file avoids gigabytes of sandbox I/O per job. Falls back to
+    a real copy across filesystems or on any link error. An existing
+    dst is unlinked first so injection never truncates through a
+    hardlink into the source file."""
+    if os.path.lexists(dst):
+        os.remove(dst)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _sandbox_copy_function(src, dst):
+    """copytree copy_function: hardlink immutable inputs, real-copy
+    the mutable set and DTALite outputs (see _SANDBOX_MUTABLE_FILES)."""
+    base = os.path.basename(src)
+    if base in _SANDBOX_MUTABLE_FILES or (
+            base.startswith("output_") and base.endswith(".csv")):
+        shutil.copy2(src, dst)
+    else:
+        _link_or_copy(src, dst)
+
+
 def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
                   dta_settings_overrides=None, weights_csv=None,
                   demand_window_start=None, choice_sets_pkl=None):
@@ -797,15 +856,16 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
 
     sandbox_data = os.path.join(sandbox, "DTALite_Files")
     log("%s: copying DTALite_Files -> sandbox ..." % name)
-    shutil.copytree(data_dir, sandbox_data)
+    shutil.copytree(data_dir, sandbox_data,
+                    copy_function=_sandbox_copy_function)
 
     if choice_sets_pkl is not None:
         # Subfolder layout: choice_sets.pkl lives outside the network
         # folder, but every job reads DTALite_Files/choice_sets.pkl
         # inside its sandbox, so inject it there (overwriting any
         # stale copy the network folder may hold).
-        shutil.copy2(choice_sets_pkl,
-                     os.path.join(sandbox_data, "choice_sets.pkl"))
+        _link_or_copy(choice_sets_pkl,
+                      os.path.join(sandbox_data, "choice_sets.pkl"))
         log("%s: injected choice_sets.pkl from %s"
             % (name, choice_sets_pkl))
 
@@ -835,13 +895,13 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
 
     if sample_csv is not None:
         dst = os.path.join(sandbox_data, "input_agent_initial.csv")
-        shutil.copy2(sample_csv, dst)
+        _link_or_copy(sample_csv, dst)
         log("%s: injected sampled agents (%s)"
             % (name, os.path.basename(sample_csv)))
 
     if weights_csv is not None:
         dst = os.path.join(sandbox_data, "agent_weights.csv")
-        shutil.copy2(weights_csv, dst)
+        _link_or_copy(weights_csv, dst)
         log("%s: injected generated weights (%s)"
             % (name, os.path.basename(weights_csv)))
 
@@ -852,17 +912,18 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
             src = os.path.join(HERE, fn)
         if not os.path.isfile(src):
             raise RuntimeError("required script not found: %s" % src)
-        shutil.copy2(src, sandbox)
+        _link_or_copy(src, os.path.join(sandbox, fn))
     for fn in ENGINE_FILES:
         src = os.path.join(HERE, fn)
         if not os.path.isfile(src):
             raise RuntimeError("required engine file not found: %s" % src)
-        shutil.copy2(src, sandbox)
+        _link_or_copy(src, os.path.join(sandbox, fn))
     for dirname in ENGINE_DIRS:
         src = os.path.join(HERE, dirname)
         if not os.path.isdir(src):
             raise RuntimeError("required engine dir not found: %s" % src)
-        shutil.copytree(src, os.path.join(sandbox, dirname))
+        shutil.copytree(src, os.path.join(sandbox, dirname),
+                        copy_function=_link_or_copy)
     log("%s: sandbox ready (%s)" % (name, sandbox))
     return sandbox
 
@@ -914,7 +975,8 @@ def proposed_commands(sandbox, seed, network="siouxfalls", engine="pysim"):
 
 
 def scenario_commands(method, sandbox, seed, network="siouxfalls",
-                      gap_threshold=0.001, engine="pysim"):
+                      gap_threshold=0.001, engine="pysim",
+                      include_reaction=True):
     """Guidance scenario followed by the preference-reaction step.
 
     method is "realtime_1min", "realtime_10min" or "ue"."""
@@ -946,6 +1008,11 @@ def scenario_commands(method, sandbox, seed, network="siouxfalls",
         scenario_desc = "UE baseline (MSA guidance)"
         guidance_csv = os.path.join(staging, "ue_routes.csv")
 
+    if not include_reaction:
+        # Calibration mode: UE LinkMOE/agent outputs only; the
+        # preference-reaction second simulation is not needed and
+        # must not be able to fail the calibration job.
+        return [(scenario, scenario_desc)]
     reaction = [PY, os.path.join(sandbox, "preference_reaction.py"),
                 "--guidance-csv", guidance_csv,
                 "--data-dir", data,
@@ -1021,7 +1088,28 @@ def sweep_commands(sub, sandbox, seed, bigloops=None, mpr_points=None,
 _CMD_TIMEOUT_S = 4 * 3600
 _RUN_POLL_S = 2.0
 _RUN_STALL_S = 30 * 60  # overridden by --stall-timeout-min in main()
-_RUN_ABS_S = 18 * 3600
+
+
+def _env_timeout_s(name, default_h):
+    """Timeout seconds from env var `name` (hours, float); 0/negative
+    or unparseable falls back to default_h. CLI flags override env."""
+    raw = os.environ.get(name)
+    if raw:
+        try:
+            hours = float(raw)
+            if hours > 0:
+                return hours * 3600
+        except ValueError:
+            pass
+    return default_h * 3600
+
+
+# Absolute caps. Defaults: 18 h (Sioux Falls). Baltimore main() raises
+# both to 14 days unless --abs-timeout-h/--phase-timeout-h or the env
+# vars below say otherwise: a 1.77M-agent UE job legitimately runs
+# for days, and an 18 h kill collects nothing.
+_RUN_ABS_S = _env_timeout_s("WHOLERUNNER_ABS_TIMEOUT_H", 18)
+_PHASE_A_TIMEOUT_S = _env_timeout_s("WHOLERUNNER_PHASE_TIMEOUT_H", 18)
 
 
 def _kill_proc_tree(proc):
@@ -1211,6 +1299,7 @@ def _run_commands(label, sandbox, cmds, tracker, key, parse_line):
 def run_job(job, sandbox, tracker, args):
     """Run one job's command sequence inside its sandbox. Returns
     (ok, elapsed). `job` is a job dict built by build_jobs()."""
+    job["started_at"] = time.time()
     cmds = job["commands"](sandbox, args)
     key = job["key"]
     return _run_commands(job["label"], sandbox, cmds, tracker, key,
@@ -1295,8 +1384,48 @@ def count_agent_bands(agent_ids):
     return n_int, n_ee, n_wu
 
 
+def _row_completed(row, cols):
+    """True if the row's complete_flag marks completion ('c').
+
+    Files without a complete_flag column are treated as all-complete
+    (legacy formats), so the filter only bites where DTALite/PySim
+    actually record completion."""
+    flag_c = cols.get("complete_flag")
+    if flag_c is None:
+        return True
+    return (row.get(flag_c) or "").strip().lower() in (
+        "c", "complete", "completed", "1", "true", "yes")
+
+
+def agent_band_counts(path):
+    """(n_internal, n_ee, n_warmup, completed_internal) launched-row
+    counts by ID band in an agent file; zeros if file/column absent."""
+    counts = [0, 0, 0, 0]
+    if not path or not os.path.isfile(path):
+        return tuple(counts)
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            cols = norm_headers(reader.fieldnames or [])
+            aid_c = cols.get("agent_id")
+            if aid_c is None:
+                return tuple(counts)
+            for row in reader:
+                band = agent_band(row.get(aid_c) or "")
+                idx = {"internal": 0, "ee": 1, "warmup": 2}[band]
+                counts[idx] += 1
+                if band == "internal" and _row_completed(row, cols):
+                    counts[3] += 1
+    except OSError:
+        return (0, 0, 0, 0)
+    return tuple(counts)
+
+
 def count_completed_bands(path):
-    """(n_int_c, n_ee_c, n_wu_c) completed agents by ID band in an agent file."""
+    """(n_int_c, n_ee_c, n_wu_c) completed agents by ID band in an agent file.
+
+    Only rows whose complete_flag marks completion count (previously
+    every row counted, inflating completion at full demand)."""
     n_int = n_ee = n_wu = 0
     with open(path, newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
@@ -1305,6 +1434,8 @@ def count_completed_bands(path):
             raise ValueError("missing agent_id in %s" % path)
         aid_c = cols["agent_id"]
         for row in reader:
+            if not _row_completed(row, cols):
+                continue
             band = agent_band(row.get(aid_c) or "")
             if band == "warmup":
                 n_wu += 1
@@ -1341,11 +1472,16 @@ def read_agent_paths(path, internal_only=True):
 
 
 def satisfaction(actual_paths, ref_paths):
-    """(n_satisfied, n_common, rate) on the intersection of agent_ids."""
-    common = set(actual_paths) & set(ref_paths)
-    n_sat = sum(1 for a in common if actual_paths[a] == ref_paths[a])
-    rate = (n_sat / len(common)) if common else 0.0
-    return n_sat, len(common), rate
+    """(n_satisfied, n_launched, rate).
+
+    Denominator is the launched internal agents (the reference/UOinfor
+    set), NOT the intersection with actual: agents missing from the
+    actual file (incomplete/vanished) count as unsatisfied instead of
+    silently shrinking the denominator."""
+    n_sat = sum(1 for a, p in ref_paths.items()
+                if actual_paths.get(a) == p)
+    rate = (n_sat / len(ref_paths)) if ref_paths else 0.0
+    return n_sat, len(ref_paths), rate
 
 
 def find_tt_col(cols):
@@ -1371,6 +1507,8 @@ def sum_travel_minutes(path, internal_only=True):
         for row in reader:
             if aid_c is not None and is_background_agent(row.get(aid_c) or ""):
                 continue
+            if not _row_completed(row, cols):
+                continue  # partial trips excluded from veh-hrs
             try:
                 v = float(row[tt_c])
             except (TypeError, ValueError):
@@ -1475,8 +1613,15 @@ def compute_linkmoe_metrics(path):
 
     Delay (veh-hrs) = sum over links of
         (travel_time - free-flow_travel_time) * total_link_volume / 60
-    (linkmoe_delay.py). V/C = total_link_volume /
-    link_capacity_in_vhc_per_hour (congestion_metric.md); max V/C is the
+    (linkmoe_delay.py). Basis caveat: travel_time is DTALite's
+    period-average link TT and total_link_volume spans the whole
+    loading window (warmup + peak), so delay blends both regimes; it
+    is a whole-window total, not a peak-hour figure.
+    V/C = vol_h18 / link_capacity_in_vhc_per_hour, i.e. the
+    17:00-18:00 hour-ending peak-hour volume against hourly capacity
+    (previously total window volume / hourly capacity, inflating V/C
+    roughly by the window length). Files without vol_h18 fall back to
+    total_link_volume. Max V/C is the
     peak, p95 V/C the 95th-percentile link (same index rule as
     compute_congestion.py: sorted values, index int(0.95 * n)),
     over_cap counts V/C > 1.0, heavy counts V/C > 0.8.
@@ -1497,21 +1642,24 @@ def compute_linkmoe_metrics(path):
         if any(k not in cols for k in need):
             return out
         tt_c, fft_c, vol_c, cap_c = (cols[k] for k in need)
+        hour_c = cols.get("vol_h18")  # 17:00-18:00, hour-ending bin
         for row in reader:
             try:
                 tt = float(row[tt_c])
                 fft = float(row[fft_c])
                 vol = float(row[vol_c])
                 cap = float(row[cap_c])
+                hour_vol = (float(row[hour_c]) if hour_c is not None
+                            else vol)
             except (TypeError, ValueError):
                 continue
             if not (tt == tt and fft == fft and vol == vol
-                    and cap == cap):
+                    and cap == cap and hour_vol == hour_vol):
                 continue
             total += (tt - fft) * vol
             n += 1
             if cap > 0:
-                vcs.append(vol / cap)
+                vcs.append(hour_vol / cap)
     if n == 0:
         return out
     out["delay"] = total / 60.0
@@ -1566,7 +1714,10 @@ def sum_emissions(path):
                     break
         if not use:
             return out
+        cols_norm = norm_headers(reader.fieldnames or [])
         for row in reader:
+            if not _row_completed(row, cols_norm):
+                continue  # partial trips excluded from emissions
             for name, col in use.items():
                 try:
                     v = float(row[col])
@@ -1650,7 +1801,8 @@ def _fmt_metric(name, value):
     """Format one metric value for summary.csv; None -> empty string."""
     if value is None:
         return ""
-    if name in ("over_cap", "heavy"):
+    if name in ("over_cap", "heavy", "n_internal", "n_ee", "n_warmup",
+                "completed_internal"):
         return str(int(value))
     if name in ("co2", "nox", "co", "hc"):
         return "%.1f" % value
@@ -1672,8 +1824,10 @@ def append_summary_row(results_root, seed, test, level, method, mpr,
            "mpr": "" if mpr is None else str(mpr)}
     for name in ("satisfaction", "veh_hrs", "delay", "energy", "co2",
                  "nox", "co", "hc", "linkvol_acc", "max_vc", "p95_vc",
-                 "over_cap", "heavy"):
+                 "over_cap", "heavy", "n_internal", "n_ee", "n_warmup",
+                 "completed_internal"):
         row[name] = _fmt_metric(name, metrics.get(name))
+    row["status"] = metrics.get("status") or "ok"
     with open(path, "a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=SUMMARY_COLUMNS,
                                 extrasaction="ignore")
@@ -1732,6 +1886,14 @@ def collect_metrics(agent_path, linkmoe_path, uo_path=None,
     if predict_linkmoe_path is not None and linkmoe_path is not None:
         metrics["linkvol_acc"] = linkvol_accuracy(predict_linkmoe_path,
                                                   linkmoe_path)
+    (metrics["n_internal"], metrics["n_ee"], metrics["n_warmup"],
+     metrics["completed_internal"]) = agent_band_counts(agent_path)
+    # Missing core metrics mark the row partial instead of letting it
+    # pass as a blank success. Satisfaction is excluded: calibration
+    # mode legitimately has none.
+    core = ("veh_hrs", "delay", "energy", "max_vc")
+    metrics["status"] = ("partial" if any(metrics[k] is None
+                                          for k in core) else "ok")
     return metrics
 
 # ----------------------------------------------------------------------
@@ -1808,6 +1970,21 @@ def collect_scenario(job, sandbox, results_root, seed):
             dst = os.path.join(out, os.path.basename(src))
             shutil.copy2(src, dst)
             copied.append(os.path.basename(src))
+
+    # Required outputs must exist, be non-empty, and be fresh (written
+    # by this job, not stale sandbox copies). Missing outputs are a
+    # failed job, never a blank-metrics success.
+    started = job.get("started_at")
+    for req in ("output_agent.csv", "output_LinkMOE.csv"):
+        req_path = os.path.join(data, req)
+        if not os.path.isfile(req_path) or os.path.getsize(req_path) == 0:
+            raise RuntimeError(
+                "%s: required output missing/empty: %s"
+                % (job["key"], req_path))
+        if started and os.path.getmtime(req_path) < started - 2:
+            raise RuntimeError(
+                "%s: required output is stale (predates job start): %s"
+                % (job["key"], req_path))
 
     full = os.path.join(out, "full_results")
     os.makedirs(full, exist_ok=True)
@@ -2192,10 +2369,56 @@ def _manifest_demand_od_cells(data_dir, network="siouxfalls"):
         return None
 
 
+def _manifest_choice_set_sidecar(data_dir, pkl):
+    """(od_cells, total_routes) from the rebuild coverage report, or
+    None. Avoids unpickling ~1 GB just to count routes for the
+    manifest. The report line is written by build_choice_sets from
+    the same dict that is pickled:
+        Merged choice_sets.pkl: <N> zone pairs, <M> paths
+    Searched in audit/ next to data_dir and one level up (rebuild
+    layout baltimore_files/{network,choice_sets,audit} with data_dir
+    or choice_dir pointing at a subfolder). When a BUILD_COMPLETE.txt
+    stamp is found alongside, its recorded choice_sets.pkl byte size
+    must match the pickle on disk, else the sidecar is stale and the
+    caller falls back to unpickling."""
+    import re
+    candidates = []
+    base = os.path.abspath(data_dir)
+    for root in (base, os.path.dirname(base)):
+        candidates.append(os.path.join(
+            root, "audit", "choice_set_coverage_report.txt"))
+    for path in candidates:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        m = re.search(r"Merged choice_sets\.pkl: (\d+) zone pairs, "
+                      r"(\d+) paths", text)
+        if not m:
+            continue
+        stamp = os.path.join(os.path.dirname(os.path.dirname(path)),
+                             "BUILD_COMPLETE.txt")
+        try:
+            with open(stamp, encoding="utf-8",
+                      errors="replace") as f:
+                stamp_text = f.read()
+        except OSError:
+            stamp_text = ""
+        sm = re.search(r"choice_sets\.pkl: (\d+) bytes", stamp_text)
+        if sm and int(sm.group(1)) != os.path.getsize(pkl):
+            return None
+        return int(m.group(1)), int(m.group(2))
+    return None
+
+
 def _manifest_choice_set(data_dir):
     """(source_file, od_cells, total_routes) for the choice set."""
     pkl = os.path.join(data_dir, "choice_sets.pkl")
     if os.path.isfile(pkl):
+        sidecar = _manifest_choice_set_sidecar(data_dir, pkl)
+        if sidecar is not None:
+            return ("choice_sets.pkl", sidecar[0], sidecar[1])
         try:
             import pickle
             with open(pkl, "rb") as f:
@@ -2437,6 +2660,49 @@ def print_summary(results_root, tests, outcomes, agg_status):
 # ----------------------------------------------------------------------
 # Auto-clear (per-test / per-level scope only, never the results root)
 # ----------------------------------------------------------------------
+# Engine inputs the sandbox/DTALite jobs assume inside --data-dir.
+# Checked up front (preflight) so an incomplete data dir fails before
+# generation, auto-clear, or gigabytes of sandbox copying -- the
+# 2026-12-15 calibration death (missing input_demand_file_list.csv
+# discovered deep in sandbox setup) is the type specimen.
+REQUIRED_DATA_FILES = (
+    "input_link.csv", "input_node.csv", "input_zone.csv",
+    "DTASettings.txt", "input_demand_file_list.csv",
+    "input_demand.csv", "input_demand_type.csv", "input_link_type.csv",
+    "input_movement.csv", "input_node_control_type.csv",
+    "input_scenario_settings.csv", "input_activity_location.csv",
+)
+
+
+def preflight_data_dir(data_dir, network="siouxfalls", engine="pysim",
+                       choice_sets_pkl=None, parametric=False):
+    """List of required files missing from data_dir (empty = ready).
+
+    choice_sets.pkl may live in --choice-sets-dir instead of data_dir.
+    agent_weights.csv is required only in pool mode; parametric mode
+    injects generated weights. DTALite.exe only for --engine dtalite;
+    SiouxFalls_net.xlsx (preference weights) for Baltimore."""
+    missing = []
+    for name in REQUIRED_DATA_FILES:
+        if not os.path.isfile(os.path.join(data_dir, name)):
+            missing.append(name)
+    if engine == "dtalite" and not os.path.isfile(
+            os.path.join(data_dir, "DTALite.exe")):
+        missing.append("DTALite.exe")
+    if network == "baltimore" and not os.path.isfile(
+            os.path.join(data_dir, "SiouxFalls_net.xlsx")):
+        missing.append("SiouxFalls_net.xlsx")
+    if choice_sets_pkl is not None:
+        if not os.path.isfile(choice_sets_pkl):
+            missing.append(choice_sets_pkl)
+    elif not os.path.isfile(os.path.join(data_dir, "choice_sets.pkl")):
+        missing.append("choice_sets.pkl")
+    if not parametric and not os.path.isfile(
+            os.path.join(data_dir, "agent_weights.csv")):
+        missing.append("agent_weights.csv")
+    return missing
+
+
 def auto_clear_results(results_root, tests, levels):
     """Delete and recreate the results subdirectories for the tests in
     `tests` -- per-test scope only, never the results root itself. For
@@ -2685,7 +2951,9 @@ def build_jobs(args, tests, levels, mpr_points, results_root):
                  "netconfig.py", "dta_settings.py"],
                 os.path.join(base_dir, METHOD_DIRS[method]), "scenario",
                 lambda sb, a, m=method: scenario_commands(
-                    m, sb, a.seed, a.network, a.gap_threshold, a.engine))
+                    m, sb, a.seed, a.network, a.gap_threshold, a.engine,
+                    include_reaction=(
+                        getattr(a, "mode", "test") != "calibration")))
         # UE guidance.
         jobs[prefix + "-ue"] = _job(
             prefix + "-ue", "T%d L%d UE" % (test, level), "ue", test,
@@ -2694,7 +2962,9 @@ def build_jobs(args, tests, levels, mpr_points, results_root):
              "dta_settings.py"],
             os.path.join(base_dir, "ue"), "scenario",
             lambda sb, a: scenario_commands(
-                "ue", sb, a.seed, a.network, a.gap_threshold, a.engine))
+                "ue", sb, a.seed, a.network, a.gap_threshold, a.engine,
+                include_reaction=(
+                    getattr(a, "mode", "test") != "calibration")))
 
     if 1 in tests:
         add_system_jobs(1, BASELINE_LEVEL, t1)
@@ -2834,6 +3104,14 @@ def parse_args(argv=None):
                     help="keep temp/run_<pid>/ sandboxes after success")
     ap.add_argument("--max-workers", type=int, default=None,
                     help="parallel workers (default: min(4, jobs))")
+    ap.add_argument("--abs-timeout-h", type=float, default=None,
+                    help="absolute per-job timeout in hours (default: "
+                         "18, or 14 days for --network baltimore; env "
+                         "WHOLERUNNER_ABS_TIMEOUT_H). 0 = no cap.")
+    ap.add_argument("--phase-timeout-h", type=float, default=None,
+                    help="Phase A hard deadline in hours (default: "
+                         "same rule as --abs-timeout-h; env "
+                         "WHOLERUNNER_PHASE_TIMEOUT_H). 0 = no cap.")
     ap.add_argument("--stall-timeout-min", type=float, default=30,
                     help="kill a job if no progress for this many minutes "
                          "(default: 30; 0 disables)")
@@ -2902,6 +3180,7 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     global _RUN_STALL_S, _CMD_TIMEOUT_S, BASELINE_LEVEL
+    global _RUN_ABS_S, _PHASE_A_TIMEOUT_S
     if args.baseline_level < 1:
         print("ERROR: --baseline-level must be a positive integer "
               "(got %s)" % args.baseline_level, file=sys.stderr)
@@ -2970,6 +3249,25 @@ def main(argv=None):
                if args.warmup_agents is not None
                else "scale %.2f" % args.warmup_scale))
     BASELINE_LEVEL = args.baseline_level
+    # Absolute timeout caps: CLI > env > network default (Baltimore
+    # 14 days, effectively unlimited for a calibration/battery run;
+    # Sioux Falls 18 h). 0 disables the cap.
+    for _flag, _env, _attr in (
+            (args.abs_timeout_h, "WHOLERUNNER_ABS_TIMEOUT_H",
+             "_RUN_ABS_S"),
+            (args.phase_timeout_h, "WHOLERUNNER_PHASE_TIMEOUT_H",
+             "_PHASE_A_TIMEOUT_S")):
+        if _flag is not None:
+            _val = float("inf") if _flag <= 0 else _flag * 3600
+        elif os.environ.get(_env):
+            _val = globals()[_attr]  # env already applied at import
+        elif args.network == "baltimore":
+            _val = 14 * 24 * 3600
+        else:
+            _val = 18 * 3600
+        globals()[_attr] = _val
+    log("timeouts: abs %.1f h, phase %.1f h"
+        % (_RUN_ABS_S / 3600, _PHASE_A_TIMEOUT_S / 3600))
     if args.stall_timeout_min <= 0:
         _RUN_STALL_S = float('inf')
     else:
@@ -3022,6 +3320,18 @@ def main(argv=None):
                        if choice_dir else None)
     if choice_sets_pkl is not None and not os.path.isfile(choice_sets_pkl):
         print("ERROR: choice set not found: %s" % choice_sets_pkl,
+              file=sys.stderr)
+        sys.exit(2)
+
+    # Preflight: fail before generation/auto-clear/sandbox copying if
+    # the data dir is incomplete, listing every missing file at once.
+    _missing = preflight_data_dir(
+        data_dir, network=args.network, engine=args.engine,
+        choice_sets_pkl=choice_sets_pkl,
+        parametric=args.agents is not None)
+    if _missing:
+        print("ERROR: data dir %s is missing %d required file(s):\n  %s"
+              % (data_dir, len(_missing), "\n  ".join(_missing)),
               file=sys.stderr)
         sys.exit(2)
 
@@ -3219,6 +3529,11 @@ def main(argv=None):
             if missing:
                 print("ERROR: %s is missing required script(s): %s"
                       % (key, ", ".join(missing)), file=sys.stderr)
+                write_run_manifest(
+                    results_root, args, tests, data_dir, "failed",
+                    None, None, _run_started, time.time(),
+                    _run_cmdline, pool_file, levels, sample_counts,
+                    gen_info=gen_info, choice_dir=choice_dir)
                 sys.exit(1)
 
     if args.max_workers is not None and args.max_workers < 1:
@@ -3308,6 +3623,11 @@ def main(argv=None):
             sandboxes[key] = sb
     except Exception as e:
         print("ERROR: sandbox setup failed: %s" % e, file=sys.stderr)
+        write_run_manifest(results_root, args, tests, data_dir,
+                           "failed", None, None, _run_started,
+                           time.time(), _run_cmdline, pool_file,
+                           levels, sample_counts, gen_info=gen_info,
+                           choice_dir=choice_dir)
         if display_thread:
             stop_event.set()
             display_thread.join(timeout=5)
@@ -3323,7 +3643,7 @@ def main(argv=None):
     max_workers = args.max_workers or min(4, max(1, n_jobs))
 
     if n_jobs or pending:
-        _PHASE_A_TIMEOUT_S = 18 * 3600
+        # _PHASE_A_TIMEOUT_S set in main() (Baltimore: 14 days).
         _POLL_INTERVAL_S = 10.0
 
         def _collect_now(key):

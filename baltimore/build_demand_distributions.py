@@ -169,6 +169,17 @@ def _f(v):
 
 
 def _i(v):
+    # Fast path for plain integer strings (the overwhelmingly common
+    # zone-id shape). The magnitude guard keeps it identical to the
+    # float route: int(float(s)) is exact only below 2**53, so larger
+    # values fall through to the original code.
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        pass
+    else:
+        if -9007199254740992 < n < 9007199254740992:
+            return n
     x = _f(v)
     return None if x is None else int(x)
 
@@ -437,6 +448,11 @@ def _window_of(dep):
     return "outside"
 
 
+_LEG_STAT_KEYS = {(leg, win): "%s_%s" % (leg, win)
+                  for leg in ("outbound", "return")
+                  for win in ("peak", "warmup", "outside")}
+
+
 class Reservoir:
     """Deterministic reservoir sample (per-zone RNG seeded by zone)."""
 
@@ -480,7 +496,8 @@ def pass1_collect(trips_dir, reservoir_cap=400):
         with fh:
             for row in reader:
                 st["rows"] += 1
-                if _clean(row[i_mode]) != "autoDriver":
+                if row[i_mode] != "autoDriver" and \
+                        _clean(row[i_mode]) != "autoDriver":
                     st["other_mode"] += 1
                     continue
                 st["auto_driver"] += 1
@@ -784,7 +801,8 @@ def pass2_count(trips_dir, centroids, dropped, external, affine,
         with fh:
             for row in reader:
                 st["rows"] += 1
-                if _clean(row[i_mode]) != "autoDriver":
+                if row[i_mode] != "autoDriver" and \
+                        _clean(row[i_mode]) != "autoDriver":
                     continue
                 st["auto_driver"] += 1
                 oz = _i(row[i_oz])
@@ -793,11 +811,12 @@ def pass2_count(trips_dir, centroids, dropped, external, affine,
                 if oz is None or dz is None or dep is None:
                     st["bad_zone_or_dep"] += 1
                     continue
-                ox, oy = _f(row[i_ox]), _f(row[i_oy])
-                dx, dy = _f(row[i_dx]), _f(row[i_dy])
-                o_xy = (ox, oy) if None not in (ox, oy) else None
-                d_xy = (dx, dy) if None not in (dx, dy) else None
-                legs = [("outbound", dep, oz, dz, o_xy, d_xy)]
+                # Coordinates are parsed lazily below, only when a
+                # leg falls in-window: _classify_leg never reads them
+                # for outside legs, and bad-coord counting happens
+                # inside classification, so deferring the parse
+                # changes no counter or sample.
+                legs = [("outbound", dep, oz, dz)]
                 ret_raw = _clean(row[i_ret]).lower()
                 if ret_raw in NA_VALUES:
                     st["return_na"] += 1
@@ -807,10 +826,22 @@ def pass2_count(trips_dir, centroids, dropped, external, affine,
                         st["return_na"] += 1
                     else:
                         st["return_present"] += 1
-                        legs.append(("return", ret, dz, oz, d_xy, o_xy))
-                for leg_type, when, loz, ldz, lo_xy, ld_xy in legs:
+                        legs.append(("return", ret, dz, oz))
+                o_xy = d_xy = None
+                coords_parsed = False
+                for leg_type, when, loz, ldz in legs:
                     window = _window_of(when)
-                    st["%s_%s" % (leg_type, window)] += 1
+                    st[_LEG_STAT_KEYS[(leg_type, window)]] += 1
+                    if window != "outside" and not coords_parsed:
+                        ox, oy = _f(row[i_ox]), _f(row[i_oy])
+                        dx, dy = _f(row[i_dx]), _f(row[i_dy])
+                        o_xy = (ox, oy) if None not in (ox, oy) else None
+                        d_xy = (dx, dy) if None not in (dx, dy) else None
+                        coords_parsed = True
+                    if leg_type == "outbound":
+                        lo_xy, ld_xy = o_xy, d_xy
+                    else:
+                        lo_xy, ld_xy = d_xy, o_xy
                     kind, counted = _classify_leg(
                         counts, window, leg_type, loz, ldz, lo_xy, ld_xy,
                         centroids, dropped, external, affine, crossings)

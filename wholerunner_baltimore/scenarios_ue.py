@@ -5,14 +5,17 @@ Merged from two independent implementations (/tmp/build_A and /tmp/build_B),
 both targeting the MSA procedure for Dynamic User Equilibrium from Bingrong
 Sun's 2018 dissertation (Chapter 4, Test 4; after Sheffi 1985):
 
-  Step 0: assign every agent its shortest free-flow path (historical times),
-          set n = 1, simulate with DTALite.
+  Step 0: keep every agent's generated template path, matched to its
+          choice-set slot (distributed endpoints and slot multiplicity
+          are preserved; free-flow-shortest is only a fallback for a
+          template path that matches no slot), set n = 1, simulate.
   Step 1: read link travel times from the current simulated pattern.
   Step 2: direction finding - all-or-nothing auxiliary assignment: every
           agent's shortest-travel-time route under the current link times.
   Step 3: move - each agent switches to its auxiliary route with probability
-          alpha = 1/n, otherwise keeps its current route (agent-level MSA).
-          With n = 1 the first move uses alpha = 1.0.
+          alpha = 1/(n+1), otherwise keeps its current route (agent-level
+          MSA, Halbert's 1/(itr+1)). The first move uses alpha = 0.5, never
+          the all-or-nothing alpha = 1.0.
   Step 4: re-simulate, recompute the relative gap
           (current_TT - shortest_TT) / shortest_TT, repeat until the gap
           falls below 0.1% or the iteration cap is hit. The gap always
@@ -64,6 +67,7 @@ Usage:
 
 import argparse
 import csv
+import io
 import os
 import shutil
 import subprocess
@@ -443,6 +447,78 @@ def route_time(link_pairs, link_time, freeflow, log=None):
     return total
 
 
+def _route_time_flat(nodes, link_time, freeflow, log=None):
+    """route_time over a flat node array slice.
+
+    Links are summed in path order with plain Python float addition,
+    exactly as route_time does over link-pair tuples, so the result is
+    bit-identical. (No numpy summation: pairwise summation would
+    reorder additions and could flip near-tie route choices.)
+    """
+    total = 0.0
+    for k in range(len(nodes) - 1):
+        pair = (int(nodes[k]), int(nodes[k + 1]))
+        if pair in link_time:
+            total += link_time[pair]
+        elif pair in freeflow:
+            total += freeflow[pair]
+        else:
+            total += float("inf")
+            if pair not in _missing_link_pairs:
+                _missing_link_pairs.add(pair)
+                msg = ("warning: link %s missing from both link-time tables; "
+                       "scoring it as infinite time" % (pair,))
+                if log is None:
+                    print(msg, flush=True)
+                else:
+                    log(msg)
+    return total
+
+
+class _FlatRoutes:
+    """Choice-set routes as flat int32 node arrays (evaluation only).
+
+    Duplicate slots (multiplicity-as-frequency) are deduplicated here:
+    slot_to_distinct maps each slot to its distinct route, and
+    slot_tts() expands distinct-route times back to the full slot
+    list, so best-slot selection and tie-breaking are identical to
+    evaluating every slot. Generation/initial assignment never use
+    this; they keep the full slot list.
+    """
+
+    __slots__ = ("nodes", "offsets", "slot_to_distinct", "n_slots")
+
+    def __init__(self, routes):
+        distinct = []
+        index = {}
+        self.slot_to_distinct = []
+        for r in routes:
+            key = tuple(r)
+            j = index.get(key)
+            if j is None:
+                j = len(distinct)
+                index[key] = j
+                distinct.append(key)
+            self.slot_to_distinct.append(j)
+        self.n_slots = len(routes)
+        flat = [node for key in distinct for node in key]
+        dtype = (np.int32 if not flat or
+                 max(abs(int(x)) for x in flat) < 2 ** 31 else np.int64)
+        self.nodes = np.array(flat, dtype=dtype)
+        offsets = [0]
+        for key in distinct:
+            offsets.append(offsets[-1] + len(key))
+        self.offsets = np.array(offsets, dtype=np.int64)
+
+    def slot_tts(self, link_time, freeflow, log=None):
+        distinct_tts = [
+            _route_time_flat(
+                self.nodes[self.offsets[j]:self.offsets[j + 1]],
+                link_time, freeflow, log)
+            for j in range(len(self.offsets) - 1)]
+        return [distinct_tts[j] for j in self.slot_to_distinct]
+
+
 def read_dtalite_csv(path, log):
     # DTALite's link-MOE files are ragged: data rows can carry more fields
     # (trailing comma) or fewer fields than the header row, which silently
@@ -549,6 +625,36 @@ def run_dtalite(data_dir, exe_override, timeout_s, log, engine=None):
     return refreshed
 
 
+# Reaction window (minutes after midnight): link times for the UE
+# auxiliary pattern and gap must come from the 17:00-18:00 peak hour,
+# not averaged over the warmup hour and post-peak tail.
+LINK_TIME_WINDOW_MIN = (1020.0, 1080.0)
+
+
+def _timestamp_minutes(raw):
+    """Parse a TDMOE timestamp to minutes after midnight, or None.
+
+    Accepts plain minutes (1020, 1020.5), hours (17, 17.5 -- values
+    <= 24), and HH:MM[:SS] strings.
+    """
+    text = str(raw).strip()
+    if not text:
+        return None
+    if ":" in text:
+        parts = text.split(":")
+        try:
+            return int(parts[0]) * 60.0 + float(parts[1])
+        except (ValueError, IndexError):
+            return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    if val != val:
+        return None
+    return val * 60.0 if val <= 24.0 else val
+
+
 def _try_stream_link_time_means(path, log):
     """Streaming per-link mean travel times for load_link_times().
 
@@ -573,6 +679,9 @@ def _try_stream_link_time_means(path, log):
             header_idx = None
             sums = {}
             counts = {}
+            seen_pair_ts = set()   # duplicate (u, v, ts): first row wins
+            n_window = 0
+            n_outside = 0
             for raw in f:
                 if not raw.strip():
                     continue
@@ -600,7 +709,7 @@ def _try_stream_link_time_means(path, log):
                     i_ts = find("timestamp")
                     if i_from is None or i_to is None or i_tt is None or i_ts is None:
                         return None
-                    header_idx = (i_from, i_to, i_tt)
+                    header_idx = (i_from, i_to, i_tt, i_ts)
                     n = len(header)
                     continue
                 while len(fields) > n and fields[-1] == "":
@@ -609,7 +718,7 @@ def _try_stream_link_time_means(path, log):
                     fields = fields[:n]
                 while len(fields) < n:
                     fields.append("")
-                i_from, i_to, i_tt = header_idx
+                i_from, i_to, i_tt, i_ts = header_idx
                 try:
                     u = float(fields[i_from])
                     v = float(fields[i_to])
@@ -618,11 +727,31 @@ def _try_stream_link_time_means(path, log):
                     continue
                 if u != u or v != v or tt != tt:
                     continue
+                ts_min = _timestamp_minutes(fields[i_ts])
+                if ts_min is not None and not (
+                        LINK_TIME_WINDOW_MIN[0] <= ts_min
+                        < LINK_TIME_WINDOW_MIN[1]):
+                    n_outside += 1
+                    continue
+                n_window += 1
+                dup_key = (u, v, fields[i_ts])
+                if dup_key in seen_pair_ts:
+                    continue
+                seen_pair_ts.add(dup_key)
                 key = (u, v)
                 sums[key] = sums.get(key, 0.0) + tt
                 counts[key] = counts.get(key, 0) + 1
         if header is None or not sums:
+            if n_outside and not n_window:
+                log("warning: no link-time rows inside the %d-%d min "
+                    "window in %s; falling back to unfiltered read"
+                    % (LINK_TIME_WINDOW_MIN[0], LINK_TIME_WINDOW_MIN[1],
+                       path))
             return None
+        if n_outside:
+            log("link times: %d rows outside the %d-%d min window "
+                "excluded" % (n_outside, LINK_TIME_WINDOW_MIN[0],
+                              LINK_TIME_WINDOW_MIN[1]))
         result = {(int(u), int(v)): sums[(u, v)] / counts[(u, v)]
                   for (u, v) in sums}
         # Duplicated (from, to) pairs: the free-flow table keeps the
@@ -630,10 +759,9 @@ def _try_stream_link_time_means(path, log):
         # the two tables disagree on those links. Warn once per run.
         dup = [k for k in result if k in _DUPLICATE_LINK_PAIRS]
         if dup:
-            log("warning: %d link(s) average parallel/duplicate rows "
-                "for the same (from, to) pair (e.g. %s); the free-flow "
-                "table keeps the first row, this mean averages all of "
-                "them" % (len(dup), dup[:3]))
+            log("note: %d duplicated (from, to) pair(s) in link times "
+                "(e.g. %s); first row per timestamp kept, consistent "
+                "with the free-flow table" % (len(dup), dup[:3]))
         return result
     except Exception as exc:
         log("warning: streaming read failed for %s (%s), falling back to full read"
@@ -689,6 +817,18 @@ def load_link_times(data_dir, refreshed, freeflow, log):
         c_ts = find("timestamp")
         use = df[[c_from, c_to, c_tt]].copy()
         use.columns = ["u", "v", "tt"]
+        if c_ts is not None:
+            ts_min = df[c_ts].map(_timestamp_minutes)
+            in_window = ts_min.isna() | (
+                (ts_min >= LINK_TIME_WINDOW_MIN[0])
+                & (ts_min < LINK_TIME_WINDOW_MIN[1]))
+            if in_window.any() and not in_window.all():
+                log("link times: %d rows outside the %d-%d min window "
+                    "excluded" % (int((~in_window).sum()),
+                                  LINK_TIME_WINDOW_MIN[0],
+                                  LINK_TIME_WINDOW_MIN[1]))
+                use = use[in_window]
+                df = df[in_window]
         use["u"] = pd.to_numeric(use["u"], errors="coerce")
         use["v"] = pd.to_numeric(use["v"], errors="coerce")
         use["tt"] = pd.to_numeric(use["tt"], errors="coerce")
@@ -697,18 +837,21 @@ def load_link_times(data_dir, refreshed, freeflow, log):
             log("warning: %s has no usable link travel times, skipped" % name)
             continue
         if c_ts is not None:
-            # Time-dependent file (e.g. Each iteration.csv): mean over the
-            # reported timestamps, as in build A.
+            # Time-dependent file: mean over in-window timestamps.
+            # Duplicate (u, v, timestamp) rows: first wins, matching
+            # the free-flow table's first-keep on duplicate links.
+            use = use.assign(_ts=df[c_ts].values).drop_duplicates(
+                subset=["u", "v", "_ts"], keep="first")
             link_time = use.groupby(["u", "v"])["tt"].mean().to_dict()
         else:
+            use = use.drop_duplicates(subset=["u", "v"], keep="first")
             link_time = dict(zip(zip(use["u"], use["v"]), use["tt"]))
         link_time = {(int(u), int(v)): float(t) for (u, v), t in link_time.items()}
         dup = [k for k in link_time if k in _DUPLICATE_LINK_PAIRS]
         if dup:
-            log("warning: %d link(s) average parallel/duplicate rows "
-                "for the same (from, to) pair (e.g. %s); the free-flow "
-                "table keeps the first row, this mean averages all of "
-                "them" % (len(dup), dup[:3]))
+            log("note: %d duplicated (from, to) pair(s) in link times "
+                "(e.g. %s); first row per timestamp kept, consistent "
+                "with the free-flow table" % (len(dup), dup[:3]))
         log("link times: %d links from %s" % (len(link_time), name))
         return link_time
     # No usable link times came out of this DTALite run. Falling back to
@@ -856,8 +999,11 @@ def _run(args, data_dir, result_dir, log, t_start):
     freeflow = (load_network_baltimore(str(data_dir / "input_link.csv"), log)
                 if netconfig.is_baltimore()
                 else load_network(net_path, log))
-    od_linkpairs = [[[(r[k], r[k + 1]) for k in range(len(r) - 1)] for r in routes]
-                    for routes in od_routes]
+    # Flat int32 route storage for evaluation; replaces the
+    # tuple-per-link-per-slot materialization (~100M tuples at
+    # Baltimore scale). Slot multiplicity is preserved via
+    # slot_to_distinct expansion in slot_tts().
+    od_flat = [_FlatRoutes(routes) for routes in od_routes]
 
     template = pd.read_csv(dem_path)
     agent_col, origin_col, dest_col, path_col, dep_col = detect_columns(template, log)
@@ -867,17 +1013,23 @@ def _run(args, data_dir, result_dir, log, t_start):
 
     origins = pd.to_numeric(template[origin_col], errors="coerce")
     dests = pd.to_numeric(template[dest_col], errors="coerce")
+    # Vectorized OD mapping via unique (origin, dest) pairs: the same
+    # int() truncation and od_lookup applied once per unique pair and
+    # broadcast back, so agent_od/no_od are identical to the per-agent
+    # loop.
+    _o = origins.to_numpy(dtype=float)
+    _d = dests.to_numpy(dtype=float)
+    _valid = ~(np.isnan(_o) | np.isnan(_d))
     agent_od = np.full(n_agents, -1, dtype=int)
-    no_od = 0
-    for i in range(n_agents):
-        if pd.isna(origins[i]) or pd.isna(dests[i]):
-            no_od += 1
-            continue
-        od_idx = od_lookup.get((int(origins[i]), int(dests[i])), -1)
-        if od_idx < 0:
-            no_od += 1
-        else:
-            agent_od[i] = od_idx
+    if _valid.any():
+        _pairs, _inverse = np.unique(
+            np.stack([_o[_valid], _d[_valid]], axis=1),
+            axis=0, return_inverse=True)
+        _mapped = np.array(
+            [od_lookup.get((int(a), int(b)), -1) for a, b in _pairs],
+            dtype=int)
+        agent_od[_valid] = _mapped[_inverse]
+    no_od = int((agent_od < 0).sum())
     _aids = pd.to_numeric(template[agent_col], errors="coerce").to_numpy()
     n_int, n_ee, n_wu = count_agent_bands(
         [a for a in _aids if not pd.isna(a)])
@@ -892,11 +1044,8 @@ def _run(args, data_dir, result_dir, log, t_start):
         % (n_switch, no_od))
     # The choice set holds no intrazonal (i, i) routes; flag the agents whose
     # demand is intrazonal so they are not silently excluded from the UE.
-    n_intrazonal = sum(
-        1 for i in range(n_agents)
-        if agent_od[i] < 0
-        and not pd.isna(origins[i]) and not pd.isna(dests[i])
-        and int(origins[i]) == int(dests[i]))
+    n_intrazonal = int(((agent_od < 0) & _valid
+                        & (np.trunc(_o) == np.trunc(_d))).sum())
     if n_intrazonal:
         log("warning: %d agents have intrazonal (i,i) demand, which the choice "
             "set does not cover; they stay on their template path" % n_intrazonal)
@@ -910,65 +1059,233 @@ def _run(args, data_dir, result_dir, log, t_start):
     current_route = np.full(n_agents, -1, dtype=int)
     link_time = dict(freeflow)
 
-    # Step 0: all-or-nothing on free-flow (historical) travel times.
+    # Step 0: keep each agent's generated template path, matched to its
+    # choice-set slot. Assigning every agent the free-flow-shortest slot
+    # collapsed distributed endpoints onto one route/endpoint pair per
+    # zone pair and discarded slot multiplicity. Only a template path
+    # matching no slot falls back to free-flow-shortest (counted loudly).
+    slot_lookup = {}
+    for od_idx, routes in enumerate(od_routes):
+        slot_lookup[od_idx] = {}
+        for r, nodes in enumerate(routes):
+            slot_lookup[od_idx].setdefault(tuple(nodes), r)
+    n_matched = n_fallback = 0
+    ff_best_cache = {}
+    # Group switchable agents by (OD, template string): parse and
+    # slot-match once per unique pair, broadcast the result. Counts
+    # are multiplied by group size, so matched/fallback totals and
+    # every agent's slot are identical to per-agent parsing.
+    _step0_groups = {}
     for i in np.flatnonzero(switchable):
-        od = agent_od[i]
-        best, best_tt = 0, None
-        for r, pairs in enumerate(od_linkpairs[od]):
-            tt = route_time(pairs, link_time, freeflow, log)
-            if best_tt is None or tt < best_tt:
-                best, best_tt = r, tt
-        current_route[i] = best
-    log("Step 0: all agents assigned shortest free-flow paths")
+        _step0_groups.setdefault(
+            (int(agent_od[i]), template_paths[i]), []).append(i)
+    for (od, tmpl_str), members in _step0_groups.items():
+        try:
+            tmpl = tuple(int(x) for x in
+                         tmpl_str.replace(",", ";").split(";")
+                         if x.strip())
+        except ValueError:
+            tmpl = ()
+        slot = slot_lookup[od].get(tmpl)
+        if slot is not None:
+            for i in members:
+                current_route[i] = slot
+            n_matched += len(members)
+        else:
+            if od not in ff_best_cache:
+                best, best_tt = 0, None
+                for r, tt in enumerate(
+                        od_flat[od].slot_tts(link_time, freeflow, log)):
+                    if best_tt is None or tt < best_tt:
+                        best, best_tt = r, tt
+                ff_best_cache[od] = best
+            for i in members:
+                current_route[i] = ff_best_cache[od]
+            n_fallback += len(members)
+    log("Step 0: %d agents kept generated template path/slot, %d fell "
+        "back to free-flow-shortest (template matched no slot)"
+        % (n_matched, n_fallback))
+    if n_fallback:
+        log("warning: %d switchable agents' template paths matched no "
+            "choice-set slot; their endpoints were NOT preserved"
+            % n_fallback)
+
+    # Path strings cached per (OD, slot); template strings shared.
+    _slot_path_str = {}
+
+    def _slot_string(od, slot):
+        key = (od, slot)
+        txt = _slot_path_str.get(key)
+        if txt is None:
+            txt = ";".join(str(x) for x in od_routes[od][slot]) + ";"
+            _slot_path_str[key] = txt
+        return txt
 
     def path_strings():
-        out = []
-        for i in range(n_agents):
-            if switchable[i]:
-                nodes = od_routes[agent_od[i]][current_route[i]]
-                out.append(";".join(str(x) for x in nodes) + ";")
+        return [_slot_string(int(agent_od[i]), int(current_route[i]))
+                if switchable[i] else template_paths[i]
+                for i in range(n_agents)]
+
+    # --- stream-write input_agent.csv, byte-identical to the old
+    # template.copy() + df.to_csv(lineterminator="\r\n") ---
+    # The demand template can carry helper columns (e.g. pandas
+    # "Unnamed:" columns) that must not leak into DTALite's
+    # input_agent.csv. Static column segments are rendered ONCE by
+    # pandas itself (identical float text/quoting), dynamic fields
+    # (path, endpoint nodes) are formatted per (OD, slot) and cached,
+    # and rows are stream-joined with CRLF. No per-iteration
+    # DataFrame copy or full-frame to_csv.
+    _write_cols = [c for c in template.columns
+                   if not str(c).startswith("Unnamed:")]
+    _lowered = {str(c).strip().lower(): c for c in _write_cols}
+    _from_node_col = _lowered.get("from_origin_node_id")
+    _to_node_col = _lowered.get("to_destination_node_id")
+    _dynamic = {path_col: "path"}
+    if _from_node_col is not None:
+        _dynamic[_from_node_col] = "from_node"
+    if _to_node_col is not None:
+        _dynamic[_to_node_col] = "to_node"
+    # Segments: list of ("static", [per-row text]) or ("dynamic", kind)
+    _segments = []
+    _static_run = []
+    for _c in _write_cols:
+        if _c in _dynamic:
+            if _static_run:
+                _segments.append(("static", _static_run))
+                _static_run = []
+            _segments.append(("dynamic", _dynamic[_c]))
+        else:
+            _static_run.append(_c)
+    if _static_run:
+        _segments.append(("static", _static_run))
+    _header = pd.DataFrame(columns=_write_cols).to_csv(
+        index=False, lineterminator="\r\n")
+    def _strip_eol(txt):
+        # Series/DataFrame.to_csv ignores lineterminator="" and still
+        # appends "\n"; remove exactly that one trailing newline.
+        return txt[:-1] if txt.endswith("\n") else txt
+
+    _rendered = []
+    for _kind, _payload in _segments:
+        if _kind == "static":
+            _txt = template[_payload].to_csv(
+                index=False, header=False, lineterminator="\n")
+            _lines = _txt.split("\n")
+            # to_csv ends with a trailing lineterminator; a quoted
+            # field containing a newline would break line splitting,
+            # in which case fall back to per-row rendering below.
+            if len(_lines) != n_agents + 1 or _lines[-1] != "":
+                _lines = [_strip_eol(template[_payload].iloc[[i]].to_csv(
+                    index=False, header=False, lineterminator=""
+                )) for i in range(n_agents)] + [""]
+            _rendered.append(("static", _lines[:-1]))
+        else:
+            _rendered.append(("dynamic", _payload))
+
+    def _csv_field(txt):
+        # pandas to_csv default quoting is csv.QUOTE_MINIMAL.
+        if not any(ch in txt for ch in ',\"\n\r'):
+            return txt
+        buf = io.StringIO()
+        csv.writer(buf, lineterminator="").writerow([txt])
+        return buf.getvalue()
+
+    _field_cache = {}
+
+    def _dynamic_field(kind, i):
+        if not switchable[i]:
+            # Non-switchable rows keep template values verbatim; the
+            # rendered text is cached per row on first write.
+            key = (kind, i)
+            txt = _field_cache.get(key)
+            if txt is None:
+                if kind == "path":
+                    txt = _csv_field(template_paths[i])
+                else:
+                    col = (_from_node_col if kind == "from_node"
+                           else _to_node_col)
+                    txt = _strip_eol(template[[col]].iloc[[i]].to_csv(
+                        index=False, header=False, lineterminator=""))
+                _field_cache[key] = txt
+            return txt
+        od, slot = int(agent_od[i]), int(current_route[i])
+        key = (kind, od, slot)
+        txt = _field_cache.get(key)
+        if txt is None:
+            if kind == "path":
+                txt = _csv_field(_slot_string(od, slot))
             else:
-                out.append(template_paths[i])
-        return out
+                col = (_from_node_col if kind == "from_node"
+                       else _to_node_col)
+                node = (od_routes[od][slot][0] if kind == "from_node"
+                        else od_routes[od][slot][-1])
+                # Replicate the old dtype coercion: the value was
+                # assigned into a copy of the template column array,
+                # then formatted by to_csv. Format a one-row Series
+                # built the same way so float/object text matches.
+                vals = template[col].to_numpy(copy=True)[:1]
+                vals[0] = node
+                txt = _strip_eol(pd.Series(vals).to_csv(
+                    index=False, header=False, lineterminator=""))
+            _field_cache[key] = txt
+        return txt
 
     def write_input():
-        # The demand template can carry helper columns (e.g. pandas "Unnamed:"
-        # columns) that must not leak into DTALite's input_agent.csv.
-        df = template.drop(columns=[c for c in template.columns
-                                    if str(c).startswith("Unnamed:")],
-                           errors="ignore").copy()
-        df[path_col] = pd.Series(path_strings(), index=df.index)
-        df.to_csv(data_dir / "input_agent.csv", index=False, lineterminator="\r\n")
+        lines = [_header]
+        for i in range(n_agents):
+            parts = []
+            for kind, payload in _rendered:
+                if kind == "static":
+                    parts.append(payload[i])
+                else:
+                    parts.append(_dynamic_field(payload, i))
+            lines.append(",".join(parts) + "\r\n")
+        with open(data_dir / "input_agent.csv", "w",
+                  encoding="utf-8", newline="") as fh:
+            fh.writelines(lines)
 
     write_input()
     refreshed = run_dtalite(data_dir, args.exe, args.timeout, log, args.engine)
     link_time = load_link_times(data_dir, refreshed, freeflow, log)
 
+    # Route times depend only on (zone pair, slot), not on the agent:
+    # compute once per OD present among switchable agents instead of
+    # once per agent (834k agents vs ~89k zone pairs). Accuracy-identical.
+    _od_cache = {"link_time_id": None, "best": {}, "route_tt": {}}
+
+    def _od_route_times():
+        if _od_cache["link_time_id"] != id(link_time):
+            best, route_tt = {}, {}
+            for od in np.unique(agent_od[switchable]):
+                tts = od_flat[int(od)].slot_tts(link_time, freeflow, log)
+                route_tt[int(od)] = tts
+                b = min(range(len(tts)), key=lambda r: tts[r])
+                best[int(od)] = (b, tts[b])
+            _od_cache.update(link_time_id=id(link_time), best=best,
+                             route_tt=route_tt)
+        return _od_cache["best"], _od_cache["route_tt"]
+
     def shortest_routes():
+        best, _ = _od_route_times()
         aux = np.zeros(n_agents, dtype=int)
         aux_tt = np.zeros(n_agents)
-        for i in np.flatnonzero(switchable):
-            od = agent_od[i]
-            best, best_tt = 0, None
-            for r, pairs in enumerate(od_linkpairs[od]):
-                tt = route_time(pairs, link_time, freeflow, log)
-                if best_tt is None or tt < best_tt:
-                    best, best_tt = r, tt
-            aux[i] = best
-            aux_tt[i] = best_tt
+        idx = np.flatnonzero(switchable)
+        aux[idx] = [best[int(agent_od[i])][0] for i in idx]
+        aux_tt[idx] = [best[int(agent_od[i])][1] for i in idx]
         return aux, aux_tt
 
     def relative_gap():
-        cur_sum, sp_sum = 0.0, 0.0
-        for i in np.flatnonzero(switchable):
-            od = agent_od[i]
-            cur_sum += route_time(od_linkpairs[od][current_route[i]], link_time, freeflow, log)
-            best_tt = None
-            for pairs in od_linkpairs[od]:
-                tt = route_time(pairs, link_time, freeflow, log)
-                if best_tt is None or tt < best_tt:
-                    best_tt = tt
-            sp_sum += best_tt
+        best, route_tt = _od_route_times()
+        idx = np.flatnonzero(switchable)
+        # Aggregate agents by (OD, current slot) before summing.
+        keys, counts = np.unique(
+            np.stack([agent_od[idx], current_route[idx]], axis=1),
+            axis=0, return_counts=True)
+        cur_sum = sum(int(c) * route_tt[int(od)][int(r)]
+                      for (od, r), c in zip(keys, counts))
+        od_keys, od_counts = np.unique(agent_od[idx], return_counts=True)
+        sp_sum = sum(int(c) * best[int(od)][1]
+                     for od, c in zip(od_keys, od_counts))
         if sp_sum <= 0:
             return float("inf")
         return (cur_sum - sp_sum) / sp_sum
@@ -978,14 +1295,13 @@ def _run(args, data_dir, result_dir, log, t_start):
 
     rng = np.random.default_rng(args.seed)
     order = np.flatnonzero(switchable)
-    # Spec-faithful loop guard (from build B): with n = 1 the first move
-    # would use alpha = 1.0; if Step 0 already converged, skip the loop.
+    # Loop guard: if Step 0 already converged, skip the loop entirely.
     n = 1
     iters_done = 0
     converged = gap < args.gap_threshold
     while n <= args.max_iters and not converged:
         aux, _ = shortest_routes()          # Step 2: auxiliary pattern
-        alpha = 1.0 / n                     # Step 3: move, agent-level MSA
+        alpha = 1.0 / (n + 1)               # Step 3: Halbert 1/(itr+1)
         draw = rng.random(n_switch)
         move = draw < alpha
         idx = order[move]
@@ -1006,7 +1322,9 @@ def _run(args, data_dir, result_dir, log, t_start):
         log("converged: relative gap %.6f < %.6f after %d iteration(s)"
             % (gap, args.gap_threshold, iters_done))
     else:
-        log("WARNING: gap %.6f still above %.6f after %d iteration(s) (cap reached)"
+        log("UE_NOT_CONVERGED: gap %.6f still above %.6f after %d "
+            "iteration(s) (cap reached); routes below are NOT an "
+            "equilibrium and must not be consumed as UE truth"
             % (gap, args.gap_threshold, iters_done))
 
     # Test 6 (Future Traffic Conditions Estimation): save the final MSA
@@ -1052,6 +1370,8 @@ def _run(args, data_dir, result_dir, log, t_start):
         fh.write("iterations: %d\n" % iters_done)
         fh.write("final relative gap: %.6f\n" % gap)
         fh.write("converged: %s\n" % converged)
+        fh.write("ue_status: %s\n"
+                 % ("CONVERGED" if converged else "UE_NOT_CONVERGED"))
         if veh_hours is None:
             fh.write("vehicle-hours: n/a (%s)\n" % veh_note)
         else:

@@ -277,6 +277,34 @@ def _col(row, *names):
     return None
 
 
+def _header_index(header):
+    """Column name -> index, replicating csv.DictReader semantics:
+    when a header name repeats, the LAST occurrence wins (DictReader
+    builds each row dict by zipping fieldnames with the row)."""
+    index = {}
+    for i, name in enumerate(header or ()):
+        index[name] = i
+    return index
+
+
+def _cell(row, idx):
+    """row[idx] with DictReader's restval: short rows read as None,
+    absent columns (idx None) read as None."""
+    if idx is None or idx >= len(row):
+        return None
+    return row[idx]
+
+
+def _col_idx(row, indices):
+    """_col() over pre-resolved column indices: first value that is
+    not None and not empty, else None."""
+    for idx in indices:
+        value = _cell(row, idx)
+        if value not in (None, ""):
+            return value
+    return None
+
+
 # ----------------------------------------------------------------------
 # Network loading (adapted from build_ee_choice_sets.py)
 # ----------------------------------------------------------------------
@@ -293,16 +321,26 @@ def load_links(path):
     stats = {"rows": 0, "skipped": 0, "bad_id_or_nodes": 0,
              "bad_length": 0, "bad_cost": 0}
     with open(path, "r", newline="", encoding="utf-8-sig") as fh:
-        rows = csv.DictReader(fh)
+        rows = csv.reader(fh)
+        header = next(rows, None)
+        index = _header_index(header)
         for col in ("link_id", "from_node_id", "to_node_id", "length"):
-            if col not in (rows.fieldnames or []):
+            if col not in index:
                 raise ValueError("column '%s' missing from %s" % (col, path))
+        i_lid = index["link_id"]
+        i_u = index["from_node_id"]
+        i_v = index["to_node_id"]
+        i_length = index["length"]
+        i_speed = index.get("free_speed")
+        i_ltype = index.get("link_type_name")
         for row in rows:
+            if not row:
+                continue    # DictReader skips blank rows
             stats["rows"] += 1
-            lid = _i(row.get("link_id"))
-            u = _i(row.get("from_node_id"))
-            v = _i(row.get("to_node_id"))
-            length = _f(row.get("length"))
+            lid = _i(_cell(row, i_lid))
+            u = _i(_cell(row, i_u))
+            v = _i(_cell(row, i_v))
+            length = _f(_cell(row, i_length))
             if lid is None or u is None or v is None or u == v:
                 stats["skipped"] += 1
                 stats["bad_id_or_nodes"] += 1
@@ -311,9 +349,9 @@ def load_links(path):
                 stats["skipped"] += 1
                 stats["bad_length"] += 1
                 continue
-            speed = _f(row.get("free_speed"))
+            speed = _f(_cell(row, i_speed))
             if speed is None or speed <= 0:
-                ltype = str(row.get("link_type_name") or "").strip().lower()
+                ltype = str(_cell(row, i_ltype) or "").strip().lower()
                 speed = DEFAULT_SPEED.get(ltype, FALLBACK_SPEED)
             cost = length / speed
             if not (cost > 0) or not math.isfinite(cost):
@@ -339,15 +377,23 @@ def load_nodes(path):
     if not os.path.isfile(path):
         return coords, centroids, dup_zones
     with open(path, "r", newline="", encoding="utf-8-sig") as fh:
-        for row in csv.DictReader(fh):
-            nid = _i(row.get("node_id"))
+        rows = csv.reader(fh)
+        index = _header_index(next(rows, None))
+        i_nid = index.get("node_id")
+        i_lon = tuple(index.get(n) for n in ("lon", "longitude", "x"))
+        i_lat = tuple(index.get(n) for n in ("lat", "latitude", "y"))
+        i_zid = index.get("zone_id")
+        for row in rows:
+            if not row:
+                continue    # DictReader skips blank rows
+            nid = _i(_cell(row, i_nid))
             if nid is None:
                 continue
-            lon = _f(_col(row, "lon", "longitude", "x"))
-            lat = _f(_col(row, "lat", "latitude", "y"))
+            lon = _f(_col_idx(row, i_lon))
+            lat = _f(_col_idx(row, i_lat))
             if lon is not None and lat is not None:
                 coords[nid] = (lon, lat)
-            zid = _i(row.get("zone_id"))
+            zid = _i(_cell(row, i_zid))
             if zid is not None and zid > 0:
                 if zid in centroids and centroids[zid] != nid:
                     dup_zones.append(zid)
@@ -589,11 +635,19 @@ def paths_from_origin(adj, link_cost, origin, dest_targets, max_rounds,
             stagnant = stagnant + 1 if accepted == 0 else 0
             if stagnant >= stagnation_limit:
                 break
-    # Guarantee at least one path per reachable destination.
-    for tn in dest_targets:
-        if not chosen[tn] and tn != origin:
-            runs += 1
-            _dist, parent = dijkstra(adj, {}, origin, [tn])
+    # Guarantee at least one path per reachable destination. One
+    # Dijkstra for every guarantee target, not one per destination:
+    # parent updates require strict improvement (nd < dist), so a
+    # target's parent chain is final the moment it is settled and
+    # settling further targets cannot change it. The paths are
+    # therefore identical to per-destination runs; only the run
+    # count in stats drops.
+    guarantee = [tn for tn in dest_targets
+                 if not chosen[tn] and tn != origin]
+    if guarantee:
+        runs += 1
+        _dist, parent = dijkstra(adj, {}, origin, guarantee)
+        for tn in guarantee:
             nodes, lids = reconstruct(parent, origin, tn)
             if nodes is not None:
                 chosen[tn].append((nodes, lids))
@@ -930,6 +984,38 @@ class TaskCollector(object):
         stats["shared_sample_counts"] = dict(shared_counts)
 
 
+# snap_nodes grid cache: (id(adj), id(coords), need_outgoing, cell)
+# -> (adj, coords, grid). Holding adj/coords references prevents id
+# reuse after garbage collection from aliasing a different network.
+# Callers must not mutate adj/coords between calls (none do: the
+# network is loaded once and only read). Grid construction iterates
+# coords.items() in the original order, so bucket contents and the
+# exact-distance tie behaviour (d <= best_d, last wins) are
+# identical to rebuilding the grid on every call.
+_SNAP_GRID_CACHE = {}
+
+
+def _snap_grid(coords, adj, need_outgoing, cell):
+    key = (id(adj), id(coords), need_outgoing, cell)
+    cached = _SNAP_GRID_CACHE.get(key)
+    if cached is not None:
+        return cached[2]
+    if need_outgoing:
+        usable = set(adj)
+    else:
+        usable = set()
+        for nbrs in adj.values():
+            for (v, _c, _l) in nbrs:
+                usable.add(v)
+    grid = defaultdict(list)
+    for nid, (lon, lat) in coords.items():
+        if nid in usable:
+            grid[(int(math.floor(lon / cell)),
+                  int(math.floor(lat / cell)))].append(nid)
+    _SNAP_GRID_CACHE[key] = (adj, coords, grid)
+    return grid
+
+
 def snap_nodes(coords, adj, points, need_outgoing, max_mi,
                cell=0.02):
     """Snap (lon, lat) points to the nearest usable network node.
@@ -939,21 +1025,12 @@ def snap_nodes(coords, adj, points, need_outgoing, max_mi,
     keep this fast on the full network. Returns a list of node ids
     or None per point (nothing usable within max_mi).
     """
-    in_nodes = set()
-    for nbrs in adj.values():
-        for (v, _c, _l) in nbrs:
-            in_nodes.add(v)
-    usable = set(adj) if need_outgoing else in_nodes
     # cell is in degrees (~1.4 mi of latitude at the default 0.02).
     # Endpoint snapping passes a finer cell: the nearest usable node
     # is usually a few hundred feet away, so scanning a whole
     # 1.4-mile cell per trip end would dominate the build. Only
     # exact-distance ties can resolve differently.
-    grid = defaultdict(list)
-    for nid, (lon, lat) in coords.items():
-        if nid in usable:
-            grid[(int(math.floor(lon / cell)),
-                  int(math.floor(lat / cell)))].append(nid)
+    grid = _snap_grid(coords, adj, need_outgoing, cell)
 
     def dist_mi(a, b):
         return math.hypot((a[0] - b[0]) * 53.0, (a[1] - b[1]) * 69.0)
@@ -1069,6 +1146,36 @@ def add_intrazonal_samples(collector, path, coords, adj,
     return len(rows)
 
 
+def _largest_remainder(weights, total, minimum=0):
+    """Split total across weights proportionally (largest remainder).
+    minimum=1 gives every positive-weight entry at least one when
+    feasible (len <= total); otherwise plain proportional, entries
+    may get zero. Returns a parallel list summing to total."""
+    n = len(weights)
+    if n == 0 or total <= 0:
+        return [0] * n
+    wsum = float(sum(weights))
+    if wsum <= 0:
+        weights = [1.0] * n
+        wsum = float(n)
+    quotas = [total * w / wsum for w in weights]
+    alloc = [int(math.floor(q)) for q in quotas]
+    remainder = total - sum(alloc)
+    order = sorted(range(n), key=lambda i: (-(quotas[i] - alloc[i]),
+                                            -weights[i], i))
+    for i in order[:remainder]:
+        alloc[i] += 1
+    if minimum and n <= total:
+        for i in range(n):
+            if alloc[i] < minimum and weights[i] > 0:
+                donor = max(range(n), key=lambda j: (alloc[j],
+                                                     weights[j]))
+                if alloc[donor] > minimum:
+                    alloc[donor] -= 1
+                    alloc[i] = minimum
+    return alloc
+
+
 def _allocate_slots(pair_weights, slots):
     """Split slots across connector pairs in proportion to weight
     (largest remainder), at least one slot per pair. pair_weights is
@@ -1133,6 +1240,10 @@ def add_endpoint_samples(collector, path, coords, adj, snap_max_mi,
              "groups": 0, "connector_pairs_selected": 0,
              "slots_allocated": 0, "group_weight": 0.0,
              "selected_pair_weight": 0.0, "remapped_weight": 0.0,
+             "remap_dist_weighted_mi": 0.0, "remap_max_mi": 0.0,
+             "remap_beyond_cap_rows": 0,
+             "remap_beyond_cap_weight": 0.0,
+             "remap_cap_mi": snap_max_mi,
              "same_node_dropped_weight": 0.0}
     collector.endpoint_stats = stats
     # Samples as tuples (category, oz, dz, identity, weight,
@@ -1141,24 +1252,47 @@ def add_endpoint_samples(collector, path, coords, adj, snap_max_mi,
     samples = []
     attempted = set()
     with open(path, "r", newline="", encoding="utf-8-sig") as fh:
-        for row in csv.DictReader(fh):
+        rows = csv.reader(fh)
+        index = _header_index(next(rows, None))
+        i_category = index.get("category")
+        i_weight = index.get("weight")
+        # _zone_pair / _node_pair column alternatives, resolved once.
+        i_oz = tuple(index.get(n) for n in
+                     ("from_zone_id", "from_zone", "origin_zone_id"))
+        i_dz = tuple(index.get(n) for n in
+                     ("to_zone_id", "to_zone", "dest_zone_id"))
+        i_fn = tuple(index.get(n) for n in
+                     ("from_node_id", "from_node", "origin_node_id"))
+        i_tn = tuple(index.get(n) for n in
+                     ("to_node_id", "to_node", "dest_node_id"))
+        i_from_lon = tuple(index.get(n) for n in
+                           ("from_lon", "origin_lon"))
+        i_from_lat = tuple(index.get(n) for n in
+                           ("from_lat", "origin_lat"))
+        i_to_lon = tuple(index.get(n) for n in ("to_lon", "dest_lon"))
+        i_to_lat = tuple(index.get(n) for n in ("to_lat", "dest_lat"))
+        for row in rows:
+            if not row:
+                continue    # DictReader skips blank rows
             stats["rows"] += 1
-            category = str(row.get("category") or "").strip()
-            oz, dz = _zone_pair(row)
-            weight = _f(row.get("weight"))
+            category = str(_cell(row, i_category) or "").strip()
+            oz = _i(_col_idx(row, i_oz))
+            dz = _i(_col_idx(row, i_dz))
+            weight = _f(_cell(row, i_weight))
             if (category not in SAMPLE_TO_CATEGORY or oz is None
                     or dz is None or weight is None or weight <= 0):
                 stats["invalid_rows"] += 1
                 if weight and weight > 0:
                     stats["invalid_weight"] += weight
                 continue
-            from_pt = (_f(_col(row, "from_lon", "origin_lon")),
-                       _f(_col(row, "from_lat", "origin_lat")))
-            to_pt = (_f(_col(row, "to_lon", "dest_lon")),
-                     _f(_col(row, "to_lat", "dest_lat")))
+            from_pt = (_f(_col_idx(row, i_from_lon)),
+                       _f(_col_idx(row, i_from_lat)))
+            to_pt = (_f(_col_idx(row, i_to_lon)),
+                     _f(_col_idx(row, i_to_lat)))
             from_pt = from_pt if None not in from_pt else None
             to_pt = to_pt if None not in to_pt else None
-            fn_id, tn_id = _node_pair(row)
+            fn_id = _i(_col_idx(row, i_fn))
+            tn_id = _i(_col_idx(row, i_tn))
             if category in ("internal", "warmup"):
                 if oz == dz or from_pt is None or to_pt is None:
                     stats["invalid_rows"] += 1
@@ -1262,15 +1396,29 @@ def add_endpoint_samples(collector, path, coords, adj, snap_max_mi,
 
     def map_connector(zone, direction, node, exclude=None):
         """Nearest selected connector for a snapped node (itself when
-        selected); exclude skips one node (same-node pair repair)."""
+        selected), capped at snap_max_mi (1 mi, matching the snap):
+        beyond the cap the original snapped node is kept rather than
+        moving the endpoint miles to a connector. exclude skips one
+        node (same-node pair repair); an excluded node whose only
+        alternatives are beyond the cap yields None. Returns
+        (node_or_None, remap_distance_mi, beyond_cap)."""
         key = (zone, direction, node, exclude)
         if key not in map_cache:
             cands = [c for c in connectors.get((zone, direction), [])
                      if c != exclude]
-            map_cache[key] = (
-                min(cands, key=lambda c: (_dist_mi(coords[node],
+            if not cands:
+                map_cache[key] = (None, 0.0, False)
+            else:
+                best = min(cands,
+                           key=lambda c: (_dist_mi(coords[node],
                                                    coords[c]), c))
-                if cands else None)
+                dist = _dist_mi(coords[node], coords[best])
+                if dist <= snap_max_mi:
+                    map_cache[key] = (best, dist, False)
+                elif exclude == node:
+                    map_cache[key] = (None, dist, True)
+                else:
+                    map_cache[key] = (node, dist, True)
         return map_cache[key]
 
     groups = {}   # (category, oz, dz, id_fn, id_tn) -> [Counter, wt]
@@ -1278,12 +1426,26 @@ def add_endpoint_samples(collector, path, coords, adj, snap_max_mi,
          from_distributed, to_distributed) in usable:
         co, cd = from_node, to_node
         remapped = False
+        beyond_cap = False
         if from_distributed:
-            co = map_connector(oz, "origin", co)
-            remapped = remapped or co != from_node
+            co, dist, beyond = map_connector(oz, "origin", co)
+            beyond_cap = beyond_cap or beyond
+            if co != from_node:
+                remapped = True
+                stats["remap_dist_weighted_mi"] += weight * dist
+                stats["remap_max_mi"] = max(stats["remap_max_mi"],
+                                            dist)
         if to_distributed:
-            cd = map_connector(dz, "destination", cd)
-            remapped = remapped or cd != to_node
+            cd, dist, beyond = map_connector(dz, "destination", cd)
+            beyond_cap = beyond_cap or beyond
+            if cd != to_node:
+                remapped = True
+                stats["remap_dist_weighted_mi"] += weight * dist
+                stats["remap_max_mi"] = max(stats["remap_max_mi"],
+                                            dist)
+        if beyond_cap:
+            stats["remap_beyond_cap_rows"] += 1
+            stats["remap_beyond_cap_weight"] += weight
         if remapped:
             stats["remapped_weight"] += weight
         if co == cd:
@@ -1292,13 +1454,13 @@ def add_endpoint_samples(collector, path, coords, adj, snap_max_mi,
             # rather than dropping the weight; drop only when no
             # alternative connector exists.
             if to_distributed:
-                alt = map_connector(dz, "destination", to_node,
-                                    exclude=co)
+                alt, _d, _b = map_connector(dz, "destination",
+                                            to_node, exclude=co)
                 if alt is not None:
                     cd = alt
             if co == cd and from_distributed:
-                alt = map_connector(oz, "origin", from_node,
-                                    exclude=cd)
+                alt, _d, _b = map_connector(oz, "origin", from_node,
+                                            exclude=cd)
                 if alt is not None:
                     co = alt
             if co == cd:
@@ -1312,6 +1474,14 @@ def add_endpoint_samples(collector, path, coords, adj, snap_max_mi,
     del usable
 
     top_n = min(endpoint_connector_pairs, endpoint_slots)
+    # Category slot weighting: groups sharing one (oz, dz) key (peak
+    # + warmup, EI/IE folded in) split ONE endpoint_slots budget in
+    # proportion to their leg counts (group weights), instead of
+    # each category contributing a full 20 slots (the old 20+20 made
+    # the shared list 50/50 regardless of demand). A group whose
+    # budget rounds to zero creates no tasks; the key is still
+    # served by the other groups sharing it.
+    eligible = []
     for gkey in sorted(groups):
         category, oz, dz, id_fn, id_tn = gkey
         counter, group_weight = groups[gkey]
@@ -1320,10 +1490,27 @@ def add_endpoint_samples(collector, path, coords, adj, snap_max_mi,
             stats["orphan_groups"] += 1
             stats["orphan_weight"] += group_weight
             continue
+        eligible.append((gkey, counter, group_weight, record))
+    by_key = defaultdict(list)
+    for idx, (gkey, _c, _w, _r) in enumerate(eligible):
+        by_key[(gkey[1], gkey[2])].append(idx)
+    budgets = [0] * len(eligible)
+    for _key, idxs in by_key.items():
+        alloc_b = _largest_remainder(
+            [eligible[i][2] for i in idxs], endpoint_slots, minimum=1)
+        for i, b in zip(idxs, alloc_b):
+            budgets[i] = b
+    stats["groups_zero_budget"] = sum(1 for b in budgets if b == 0)
+    for (gkey, counter, group_weight, record), budget in zip(
+            eligible, budgets):
+        category, oz, dz, id_fn, id_tn = gkey
+        if budget <= 0:
+            continue
         ranked = sorted(counter.items(),
                         key=lambda kv: (-kv[1], kv[0][0], kv[0][1]))
-        top = [(fn, tn, w) for ((fn, tn), w) in ranked[:top_n]]
-        alloc = _allocate_slots(top, endpoint_slots)
+        top = [(fn, tn, w)
+               for ((fn, tn), w) in ranked[:min(top_n, budget)]]
+        alloc = _allocate_slots(top, budget)
         record.groups[category] = [
             (fn, tn, slots, w)
             for (fn, tn, w), slots in zip(top, alloc)]
@@ -1356,7 +1543,8 @@ def collect_tasks(demand_dir, audit_dir, centroids, coords, adj, k,
                   connectors_per_zone=CONNECTORS_PER_ZONE,
                   endpoint_slots=ENDPOINT_SLOTS,
                   endpoint_connector_pairs=ENDPOINT_CONNECTOR_PAIRS,
-                  endpoint_max_distinct=0):
+                  endpoint_max_distinct=0,
+                  require_endpoint_samples=False):
     """Find and read every demand file that exists. Returns the
     TaskCollector. extra_pairs is a list of (category, path) generic
     pair CSVs (from_zone_id, to_zone_id, from_node_id, to_node_id).
@@ -1429,6 +1617,11 @@ def collect_tasks(demand_dir, audit_dir, centroids, coords, adj, k,
             endpoint_max_distinct=endpoint_max_distinct)
         collector.finish_endpoint_pairs(attempted,
                                         endpoint_present=True)
+    elif require_endpoint_samples:
+        raise ValueError(
+            "endpoint_samples.csv not found in %s and endpoint mode "
+            "is required (--require-endpoint-samples): refusing to "
+            "silently fall back to centroid loading" % demand_dir)
     else:
         collector.notes.append(
             "endpoint_samples.csv not found in demand folder; "
@@ -1509,24 +1702,31 @@ def _union_paths(choice, state, key, paths, max_per_key):
     return added
 
 
-def _append_slot_paths(choice, state, key, task):
+def _append_slot_paths(choice, state, key, task, slots=None):
     """Append an endpoint task's slot list verbatim: its distinct
-    paths, then duplicates of the best (first) path filling the
-    remaining slots. Multiplicity IS the endpoint frequency the
+    paths, then duplicate fill spread proportionally (largest
+    remainder, equal shares) across ALL distinct paths, not piled
+    on the shortest. Multiplicity IS the endpoint frequency the
     runner's uniform choice reads, so this bypasses the union
-    dedupe and the max-paths-per-key cap entirely. Returns
+    dedupe and the max-paths-per-key cap entirely. slots overrides
+    task.slots (partial-failure rescaling). Returns
     (slots_contributed, duplicate_fill)."""
     if not task.paths:
         return 0, 0
+    if slots is None:
+        slots = task.slots
     entry = choice.setdefault(key, [])
-    distinct = task.paths[:task.slots]
-    fill = task.slots - len(distinct)
+    distinct = task.paths[:slots]
+    fill = slots - len(distinct)
     entry.extend(distinct)
     if fill > 0:
-        entry.extend([distinct[0]] * fill)
+        for nodes, extra in zip(
+                distinct,
+                _largest_remainder([1.0] * len(distinct), fill)):
+            entry.extend([nodes] * extra)
     for nodes in distinct:
         _count_covered(state, nodes)
-    return task.slots, fill
+    return slots, fill
 
 
 def _task_order(task):
@@ -1579,12 +1779,19 @@ def build_choice_sets(adj, link_cost, tasks, k=DEFAULT_K, max_rounds=0,
     total_runs = 0
     if workers and workers > 1 and len(jobs) > 1:
         import multiprocessing
+        # Heaviest origins first (most destinations) so they do not
+        # cluster at the tail; stable sort keeps origin order within
+        # equal destination counts. Results are keyed by origin and
+        # credited/unioned in task order below, so dispatch order
+        # cannot change any output -- only progress log order.
+        jobs.sort(key=lambda job: -len(job[1]))
+        chunksize = max(1, len(jobs) // (workers * 8))
         with multiprocessing.Pool(
                 processes=workers, initializer=_worker_init,
                 initargs=(adj, link_cost, max_rounds,
                           stagnation_limit)) as pool:
             for done, (origin, chosen, runs) in enumerate(
-                    pool.imap(_worker_run, jobs), 1):
+                    pool.imap(_worker_run, jobs, chunksize), 1):
                 results[origin] = chosen
                 total_runs += runs
                 if progress and (done % 50 == 0 or done == len(jobs)):
@@ -1632,6 +1839,29 @@ def build_choice_sets(adj, link_cost, tasks, k=DEFAULT_K, max_rounds=0,
     key_categories = defaultdict(set)
     slots_contributed = 0
     duplicate_fill = 0
+    # Partial connector failure: endpoint tasks of one key whose
+    # connector pair found no path lose their slots; rescale the
+    # surviving tasks' slots (largest remainder, proportional to
+    # their allocated slots) back to the key's full allocated total
+    # so frequencies are not distorted by which pairs failed. Keys
+    # where every endpoint task failed keep zero (centroid fallback
+    # in build_all handles them).
+    endpoint_by_key = defaultdict(list)
+    for task in tasks:
+        if task.kind == "endpoint":
+            endpoint_by_key[(task.oz, task.dz)].append(task)
+    slots_rescaled = 0
+    for _key, key_tasks in endpoint_by_key.items():
+        intended = sum(t.slots for t in key_tasks)
+        surviving = [t for t in key_tasks if t.paths]
+        survived = sum(t.slots for t in surviving)
+        if surviving and 0 < survived < intended:
+            alloc = _largest_remainder(
+                [float(t.slots) for t in surviving], intended,
+                minimum=1)
+            for task, eff in zip(surviving, alloc):
+                slots_rescaled += eff - task.slots
+                task.slots = eff
     for task in sorted(tasks, key=_task_order):
         if not task.paths:
             continue
@@ -1668,6 +1898,7 @@ def build_choice_sets(adj, link_cost, tasks, k=DEFAULT_K, max_rounds=0,
         "collisions": collisions,
         "slots_contributed": slots_contributed,
         "duplicate_fill": duplicate_fill,
+        "slots_rescaled": slots_rescaled,
         "union_state": union_state,
         "ee_union_state": ee_union_state,
     }
@@ -1768,6 +1999,23 @@ def endpoint_report_lines(stats, share_totals, tasks, records):
                / stats["group_weight"],
                100.0 * stats["remapped_weight"]
                / stats["group_weight"]))
+    if stats.get("remapped_weight"):
+        lines.append(
+            "connector remap distance: weight-mean %.3f mi, max "
+            "%.3f mi (cap %.2f mi); beyond cap kept original node: "
+            "%d rows / %.0f weight"
+            % (stats["remap_dist_weighted_mi"]
+               / stats["remapped_weight"],
+               stats["remap_max_mi"], stats["remap_cap_mi"],
+               stats["remap_beyond_cap_rows"],
+               stats["remap_beyond_cap_weight"]))
+    elif stats.get("remap_beyond_cap_rows"):
+        lines.append(
+            "connector remap beyond %.2f mi cap kept original "
+            "node: %d rows / %.0f weight"
+            % (stats["remap_cap_mi"],
+               stats["remap_beyond_cap_rows"],
+               stats["remap_beyond_cap_weight"]))
     if stats["orphan_groups"]:
         lines.append("orphan sample groups (no matching distribution "
                      "pair): %d, %.0f weight"
@@ -1778,13 +2026,21 @@ def endpoint_report_lines(stats, share_totals, tasks, records):
                      % stats["same_node_dropped_weight"])
     endpoint_tasks = [t for t in tasks if t.kind == "endpoint"]
     contributed = sum(t.slots for t in endpoint_tasks if t.n_paths)
-    lost = sum(t.slots for t in endpoint_tasks if not t.n_paths)
+    # Failed tasks' slots were rescaled onto survivors of the same
+    # key (build_choice_sets), so "lost" is only slots of keys where
+    # every endpoint task failed.
+    keys_with_paths = {(t.oz, t.dz) for t in endpoint_tasks
+                       if t.n_paths}
+    lost = sum(t.slots for t in endpoint_tasks
+               if not t.n_paths
+               and (t.oz, t.dz) not in keys_with_paths)
     fill = sum(t.slots - len(t.paths) for t in endpoint_tasks
                if t.n_paths)
     distinct = len({id(p) for t in endpoint_tasks for p in t.paths})
     lines.append(
         "slots contributed: %d (%d distinct endpoint paths, %d "
-        "duplicate-fill); slots lost to failed connector pairs: %d "
+        "duplicate-fill); slots lost (all connector pairs of a "
+        "key failed): %d "
         "over %d tasks"
         % (contributed, distinct, fill, lost,
            sum(1 for t in endpoint_tasks if not t.n_paths)))
@@ -2119,7 +2375,8 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
               connectors_per_zone=CONNECTORS_PER_ZONE,
               endpoint_slots=ENDPOINT_SLOTS,
               endpoint_connector_pairs=ENDPOINT_CONNECTOR_PAIRS,
-              endpoint_max_distinct=0):
+              endpoint_max_distinct=0,
+              require_endpoint_samples=False):
     """Read network + demand, build, write pickles and coverage.
 
     Returns a result dict (choice, ee_choice, coverage, stats,
@@ -2166,7 +2423,8 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
         connectors_per_zone=connectors_per_zone,
         endpoint_slots=endpoint_slots,
         endpoint_connector_pairs=endpoint_connector_pairs,
-        endpoint_max_distinct=endpoint_max_distinct)
+        endpoint_max_distinct=endpoint_max_distinct,
+        require_endpoint_samples=require_endpoint_samples)
     collector.notes = repair_notes + collector.notes
     tasks = collector.tasks
     records = list(collector.pairs.values())
@@ -2257,19 +2515,27 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
 
     os.makedirs(choice_dir, exist_ok=True)
     choice_path = os.path.join(choice_dir, "choice_sets.pkl")
-    with open(choice_path, "wb") as fh:
-        pickle.dump(choice, fh, protocol=4)
     ee_path = os.path.join(choice_dir, "ee_choice_sets.pkl")
-    with open(ee_path, "wb") as fh:
-        pickle.dump(ee_choice, fh, protocol=4)
-    # Verify what was written loads back in the runner's format.
-    for path, expect in ((choice_path, choice), (ee_path, ee_choice)):
-        with open(path, "rb") as fh:
-            check = pickle.load(fh)
-        if len(check) != len(expect) or any(
-                not paths or any(len(p) < 2 for p in paths)
-                for paths in check.values()):
-            raise ValueError("verification failed for %s" % path)
+    # Atomic write: dump to a temp file in the same folder, verify
+    # it loads back in the runner's format, then os.replace over
+    # the previous good pickle. A crash mid-dump can no longer
+    # destroy the prior usable choice set.
+    for path, obj in ((choice_path, choice), (ee_path, ee_choice)):
+        tmp_path = path + ".tmp"
+        try:
+            with open(tmp_path, "wb") as fh:
+                pickle.dump(obj, fh, protocol=4)
+            with open(tmp_path, "rb") as fh:
+                check = pickle.load(fh)
+            if len(check) != len(obj) or any(
+                    not paths or any(len(p) < 2 for p in paths)
+                    for paths in check.values()):
+                raise ValueError("verification failed for %s" % path)
+            os.replace(tmp_path, path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
     for record in records:
         if record.refresh_paths() == 0:
             reasons = [t.zero_reason for t in record.tasks
@@ -2387,6 +2653,10 @@ def main(argv=None):
                     help="max distance for a substitute node when a "
                          "zone centroid cannot start/end a path "
                          "(default 2.0 mi)")
+    ap.add_argument("--require-endpoint-samples", action="store_true",
+                    help="fail if endpoint_samples.csv is absent "
+                         "instead of silently falling back to "
+                         "centroid loading")
     ap.add_argument("--allow-zero-pairs", action="store_true",
                     help="exit 0 even if some requested pairs got "
                          "zero paths (default: exit 3)")
@@ -2436,7 +2706,8 @@ def main(argv=None):
             connectors_per_zone=args.connectors_per_zone,
             endpoint_slots=args.endpoint_slots,
             endpoint_connector_pairs=args.endpoint_connector_pairs,
-            endpoint_max_distinct=args.endpoint_max_distinct_per_pair)
+            endpoint_max_distinct=args.endpoint_max_distinct_per_pair,
+            require_endpoint_samples=args.require_endpoint_samples)
     except (ValueError, OSError) as e:
         print("[choice] ERROR: %s" % e, file=sys.stderr)
         return 1
