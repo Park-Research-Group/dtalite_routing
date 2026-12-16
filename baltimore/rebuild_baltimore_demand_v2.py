@@ -37,6 +37,8 @@ and find_ee_counterparts.py must sit next to this script.
 
 import argparse
 import csv
+import datetime
+import hashlib
 import os
 import shutil
 import sys
@@ -186,6 +188,13 @@ def main(argv=None):
     ap.add_argument("--endpoint-sample-cap", type=int, default=100,
                     help="sampled real trip ends per zone pair "
                          "(default 100)")
+    ap.add_argument("--allow-missing-engine-inputs",
+                    action="store_true",
+                    help="proceed (and print the launch command) "
+                         "even if DTALite engine inputs are missing "
+                         "from --network-dir; default is fatal, "
+                         "because the runner dies in sandbox setup "
+                         "without them")
     ap.add_argument("--endpoint-max-distinct-per-pair", type=int,
                     default=5,
                     help="max distinct routes per connector pair "
@@ -201,6 +210,20 @@ def main(argv=None):
     dirs = {}
     for sub in ("network", "demand", "choice_sets", "audit"):
         dirs[sub] = os.path.join(out, sub)
+    if args.force and os.path.isdir(out):
+        # Purge managed outputs so a --force rebuild cannot merge
+        # into stale files from a prior layout/build (e.g. an old
+        # choice_sets.pkl sitting in network/). Only the four
+        # managed subfolders and the completion stamp are touched;
+        # anything else in the output folder is left alone.
+        for sub in dirs:
+            if os.path.isdir(dirs[sub]):
+                shutil.rmtree(dirs[sub])
+                log("force: purged %s" % dirs[sub])
+        stamp = os.path.join(out, "BUILD_COMPLETE.txt")
+        if os.path.isfile(stamp):
+            os.remove(stamp)
+    for sub in dirs:
         os.makedirs(dirs[sub], exist_ok=True)
 
     # --- network copy ---
@@ -238,6 +261,13 @@ def main(argv=None):
             "runner will fail in sandbox setup until they are copied "
             "into %s" % (len(missing_engine), args.network_dir,
                          ", ".join(missing_engine), dirs["network"]))
+        if not args.allow_missing_engine_inputs:
+            print("ERROR: missing DTALite engine input(s): %s. "
+                  "Copy them into %s (or pass "
+                  "--allow-missing-engine-inputs for a partial "
+                  "build; no launch command will be printed)."
+                  % (", ".join(missing_engine), args.network_dir))
+            return 2
 
     # --- stage 1: EE counterparts ---
     log("stage 1: EE crossing entry/exit counterparts")
@@ -292,7 +322,8 @@ def main(argv=None):
         dirs["network"], dirs["demand"], dirs["choice_sets"],
         dirs["audit"], workers=args.workers,
         ee_pairs_path=directed,
-        endpoint_max_distinct=args.endpoint_max_distinct_per_pair)
+        endpoint_max_distinct=args.endpoint_max_distinct_per_pair,
+        require_endpoint_samples=True)
     zero = len(result["coverage"]["zero"])
     log("choice sets: %d keys, zero-path pairs: %s"
         % (len(result["choice"]), zero))
@@ -310,6 +341,27 @@ def main(argv=None):
               "choice_set_zero_pairs.csv (pass --allow-zero-pairs to "
               "accept)" % len(fatal_zero))
         return 3
+    # Completion stamp, written last on success only: a folder
+    # without it is a partial/stale build and must not be launched.
+    stamp_path = os.path.join(out, "BUILD_COMPLETE.txt")
+    with open(stamp_path, "w", newline="") as fh:
+        fh.write("built: %s\r\n" % datetime.datetime.now().isoformat(
+            timespec="seconds"))
+        fh.write("guided_peak_agents: %d\r\n" % guided)
+        fh.write("warmup_agents: %d\r\n" % warmup)
+        fh.write("choice_set_keys: %d\r\n" % len(result["choice"]))
+        fh.write("zero_path_pairs: %d (fatal %d)\r\n"
+                 % (zero, len(fatal_zero)))
+        for name in ("choice_sets.pkl", "ee_choice_sets.pkl"):
+            path = os.path.join(dirs["choice_sets"], name)
+            digest = hashlib.md5()
+            with open(path, "rb") as pf:
+                for chunk in iter(lambda: pf.read(1 << 20), b""):
+                    digest.update(chunk)
+            fh.write("%s: %d bytes md5 %s\r\n"
+                     % (name, os.path.getsize(path),
+                        digest.hexdigest()))
+    log("wrote %s" % stamp_path)
     log("done in %.1f min" % ((time.time() - t0) / 60.0))
     log("agent counts: guided peak %d + warmup %d = %d total "
         "before EE" % (guided, warmup, guided + warmup))

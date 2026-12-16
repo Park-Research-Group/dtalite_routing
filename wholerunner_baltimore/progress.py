@@ -8,6 +8,7 @@ Set DTALITE_VERBOSE=1 in the environment to restore DTALite's console
 output (by default it is silenced to keep the bars readable).
 """
 
+import glob
 import os
 import sys
 
@@ -102,36 +103,109 @@ def dtalite_kwargs():
             "stdin": subprocess.DEVNULL, "timeout": dtalite_timeout()}
 
 
-def kill_dtalite_leftovers():
-    """Force-kill any lingering DTALite.exe processes.
+def _kill_process_tree(proc):
+    """Kill proc and its descendants, scoped to proc's own PID tree.
 
-    Called after a DTALite timeout to prevent orphaned processes from
-    holding files or CPU. Uses taskkill on Windows, pkill on POSIX.
+    Never kills by image name: sibling jobs on the same machine run
+    their own DTALite.exe and must survive this job's timeout.
+    Windows: taskkill /F /PID <pid> /T. POSIX: the child was started
+    in its own session (see run_dtalite_call), so killpg targets only
+    its process group.
     """
+    import signal
     import subprocess
-    import sys
+    if proc is None or proc.poll() is not None:
+        return
     try:
         if sys.platform == "win32":
-            subprocess.run(["taskkill", "/F", "/IM", "DTALite.exe", "/T"],
+            subprocess.run(["taskkill", "/F", "/PID", str(proc.pid), "/T"],
                            stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=30)
         else:
-            subprocess.run(["pkill", "-9", "-f", "DTALite"],
-                           stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=30)
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=30)
     except Exception:
         pass
 
 
+def kill_dtalite_leftovers(proc=None):
+    """Kill a timed-out DTALite child tree. proc is required in effect:
+    with no proc there is nothing safe to kill, so this is a no-op
+    rather than the old image-name taskkill/pkill, which murdered
+    sibling jobs' engines on parallel runs."""
+    if proc is not None:
+        _kill_process_tree(proc)
 
-def check_dtalite_outputs(label, log_path):
-    """Fail loud when DTALite exits 0 but leaves empty outputs.
+
+def run_dtalite_call(cmd, cwd=None, timeout=None, stdout=None,
+                     stderr=None):
+    """subprocess.run(check=True) equivalent that owns its child tree.
+
+    The child starts in its own process group/session; on timeout
+    only that tree is killed (by PID), then TimeoutExpired re-raises
+    so existing call-site handling is unchanged. stdin is DEVNULL.
+    """
+    import subprocess
+    kwargs = {"cwd": cwd, "stdin": subprocess.DEVNULL,
+              "stdout": stdout, "stderr": stderr}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kwargs)
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        raise
+    if returncode != 0:
+        raise subprocess.CalledProcessError(returncode, cmd)
+    return proc
+
+
+# Outputs DTALite refreshes each run. Deleted before each call so a
+# partial/failed run can never be mistaken for fresh results (the
+# scenarios_ue/preference_reaction freshness discipline). Note:
+# "Each iteration.csv" is an INPUT in the msa paths, never deleted.
+STALE_OUTPUTS = ("output_agent.csv", "output_link.csv",
+                 "output_LinkTDMOE.csv", "output_LinkMOE.csv")
+
+
+def clear_stale_outputs(data_dir="DTALite_Files"):
+    """Delete stale DTALite outputs (output_*.csv) in data_dir.
+
+    Returns the list of removed paths. Missing files are fine.
+    """
+    removed = []
+    for path in glob.glob(os.path.join(data_dir, "output_*.csv")):
+        try:
+            os.remove(path)
+            removed.append(path)
+        except OSError:
+            pass
+    return removed
+
+
+def check_dtalite_outputs(label, log_path, since=None):
+    """Fail loud when DTALite exits 0 but leaves empty/stale outputs.
 
     DTALite's g_ProgramStop() exits 0 mid-assignment, so a zero exit
     code does NOT mean the run completed: the step-0 truncation leaves
     0-byte outputs and only the MOE writers (which never ran) would
     have filled them. Catch that here, at the call site, instead of
     letting a later pandas read die with a context-free EmptyDataError.
+    When since (epoch seconds, call start) is given, outputs older
+    than the call are stale leftovers and also fail. A small grace
+    covers filesystem timestamp granularity.
     """
     for _name in ("output_agent.csv", "output_LinkTDMOE.csv"):
         _path = os.path.join("DTALite_Files", _name)
@@ -140,5 +214,12 @@ def check_dtalite_outputs(label, log_path):
                 "DTALite wrote an empty %s after %s. The exe exits 0 even "
                 "when it stops mid-assignment, so this means the run stopped "
                 "early -- see %s for the exe's own stop message."
+                % (_name, label, log_path)
+            )
+        if since is not None and os.path.getmtime(_path) < since - 2:
+            raise RuntimeError(
+                "DTALite left a stale %s after %s (mtime predates the "
+                "call). The exe exited 0 without refreshing its outputs "
+                "-- see %s for the exe's own stop message."
                 % (_name, label, log_path)
             )
