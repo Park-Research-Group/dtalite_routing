@@ -204,8 +204,23 @@ def main(argv=None):
         os.makedirs(dirs[sub], exist_ok=True)
 
     # --- network copy ---
-    for name in ("input_link.csv", "input_node.csv", "DTASettings.txt",
-                 "input_zone.csv"):
+    # The runner expects --data-dir to be a COMPLETE DTALite input
+    # folder. Copy every engine input present in --network-dir, not
+    # just link/node/settings/zone: the 2026-12-15 calibration died
+    # in sandbox setup patching input_demand_file_list.csv because
+    # the subfolder layout omitted it and the other engine inputs.
+    engine_inputs = (
+        "input_link.csv", "input_node.csv", "DTASettings.txt",
+        "input_zone.csv", "DTALite.exe", "baltimore_config.json",
+        "input_activity_location.csv", "input_demand.csv",
+        "input_demand_file_list.csv", "input_demand_type.csv",
+        "input_link_type.csv", "input_movement.csv",
+        "input_node_control_type.csv", "input_scenario_settings.csv",
+        "optional_MOE_settings.csv",
+        "optional_vehicle_emission_rate.csv",
+        "optional_vehicle_type.csv", "SiouxFalls_net.xlsx")
+    missing_engine = []
+    for name in engine_inputs:
         src = os.path.join(args.network_dir, name)
         if os.path.isfile(src):
             shutil.copyfile(src, os.path.join(dirs["network"], name))
@@ -214,9 +229,15 @@ def main(argv=None):
             print("ERROR: %s not found in %s" % (name, args.network_dir))
             return 2
         else:
+            missing_engine.append(name)
             log("network: WARNING %s not in %s; copy it into %s "
                 "before running the battery"
                 % (name, args.network_dir, dirs["network"]))
+    if missing_engine:
+        log("network: %d engine input(s) missing from %s: %s -- the "
+            "runner will fail in sandbox setup until they are copied "
+            "into %s" % (len(missing_engine), args.network_dir,
+                         ", ".join(missing_engine), dirs["network"]))
 
     # --- stage 1: EE counterparts ---
     log("stage 1: EE crossing entry/exit counterparts")
