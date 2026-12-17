@@ -40,14 +40,17 @@ Outputs (written to out_agent_csv / out_weights_csv, CRLF):
   agent_weights.csv -- agent_id, pref (pref = 1..33300 weight-pool index,
       one row per agent, same row order as input_agent.csv).
 
-Agent groups (counts are exact; OD counts match the shares in
+Agent groups (counts are exact, except that the opt-in
+still-en-route filter writes only part of the warmup group -- see
+WARMUP_BUFFER_DEFAULT_MIN; OD counts match the shares in
 expectation, not exactly):
   internal peak  N agents, departures 1020-1079 (empirical profile).
       Agent IDs 1..N. from/to nodes from the chosen path (first/last).
   EE             E agents, departures uniform over the EE window:
-                 960-1080 when the simulation window is widened
-                 (warmup present, or ee_window_widened=True), else
-                 1020-1080 peak hour only (see EE_WINDOW note).
+                 960-1080 when warmup agents were requested (even
+                 if the still-en-route filter later drops them all)
+                 or ee_window_widened=True, else 1020-1080 peak hour
+                 only (see EE_WINDOW note).
       Agent IDs 60,000,001... (Halbert's EE band, >= 60,000,000).
       from/to nodes from the sampled path's first/last nodes (like
       internal/warmup). The EE distribution row's crossing nodes only
@@ -97,6 +100,7 @@ Python 3.9 compatible, stdlib only.
 
 import argparse
 import csv
+import math
 import os
 import pickle
 import random
@@ -117,15 +121,67 @@ EE_WINDOW_WIDENED = (960.0, 1080.0)  # EE spans warmup + peak hours.
 # EE conceptually spans 960-1080 (both hours). It was restricted to
 # 1020-1080 while DTASettings started the simulation at 1020, because
 # agents departing before the window start made DTALite exit early
-# with empty output (Test 2). The runner now widens the simulation
-# and demand-loading windows to 960 whenever warmup agents are
-# present, so generate_agents uses EE_WINDOW_WIDENED when n_warmup > 0
-# (or when ee_window_widened=True is passed explicitly) and the
-# peak-hour EE_WINDOW otherwise. Callers that widen the window by
-# other means must pass ee_window_widened=True; callers that must
-# keep EE in the peak hour despite warmup pass False.
+# with empty output (Test 2). generate_agents uses
+# EE_WINDOW_WIDENED when warmup agents were requested (n_warmup > 0;
+# or when ee_window_widened=True is passed explicitly) and the
+# peak-hour EE_WINDOW otherwise. "Requested" matters once the
+# still-en-route filter below is on: the filter can drop every
+# warmup agent, but the EE departures were still drawn over
+# 960-1080, so the runner keys its sandbox widening off the same
+# fact -- it widens the simulation and demand-loading windows to
+# 960 whenever warmup agents were actually written OR EE agents
+# were generated alongside a nonzero warmup request (see
+# wholerunner._level_needs_960_window). Callers that widen the
+# window by other means must pass ee_window_widened=True; callers
+# that must keep EE in the peak hour despite warmup pass False.
 
 SHARE_TOL = 1e-6
+
+# Still-en-route warmup filter (opt-in, default off). When enabled,
+# the full warmup group is generated first -- same RNG calls, so the
+# kept agents are an exact subset of the unfiltered run at the same
+# seed -- and only agents predicted to still be traveling at minute
+# 1020 are written: departure + free-flow route time + buffer > 1020.
+#
+# Free flow is a weak predictor here, and no single buffer fixes
+# that. In the Dec 16 full-demand calibration (834,185 peak +
+# 940,620 warmup agents), 366,585 warmup agents (39.0%) were still
+# traveling after 17:00; warmup travel time had median 11.5 min but
+# mean 56.1 and p95 261.9, volume-weighted link travel time was
+# 3.877x free flow, and 1,534 links ran over 3x free flow. The
+# congestion is localized gridlock, not a uniform slowdown: the
+# typical warmup trip is over in minutes while a minority sit in
+# queues for hours. So any buffer trades the two errors off against
+# each other -- a bigger buffer keeps more late short trips that would
+# have finished before 17:00, a smaller one drops more early trips
+# that would have been trapped in a queue past 17:00 (the agents
+# that actually load the peak hour, so dropping them is the more
+# consequential error). Removing finished trips also leaves the
+# 16:00 network somewhat emptier than the unfiltered run, which
+# shifts realized travel times down a little on top of all that.
+# The buffer therefore has to be scored against a finished run
+# (predicted vs. actually still en route at 1020) rather than
+# derived from an average delay figure; the 10-minute default is a
+# provisional starting point for that scoring, not a generous
+# allowance. Pass --warmup-buffer-min once the scoring picks a value.
+WARMUP_BUFFER_DEFAULT_MIN = 10.0
+
+# Agents whose route contains a link missing from input_link.csv are
+# always kept -- dropping an agent whose route time we don't know
+# would be the wrong direction to err in. But that rule turns a
+# mismatched link file into a filter that quietly keeps everyone:
+# routes contain many links, so even a small share of wrong or
+# missing links makes most routes "unknown". The standard layout
+# builds choice sets from the same network, so unknowns should be
+# essentially zero. Warn above 1% of generated warmup agents and
+# refuse to generate above 5%: unknown agents are kept
+# unconditionally, and against a true still-en-route share around
+# 39% (Dec 16 calibration), 5% unknown could inflate the kept
+# warmup by roughly an eighth if most of them had actually finished
+# -- material for a reduced run, and far more likely to mean a wrong
+# input_link.csv than a legitimate gap in the network table.
+WARMUP_UNKNOWN_WARN_SHARE = 0.01
+WARMUP_UNKNOWN_FAIL_SHARE = 0.05
 
 # The 15 agent columns, in the converter's order. Baltimore writes
 # "path_node_sequence" (no leading space), unlike Sioux Falls.
@@ -411,8 +467,108 @@ def _path_string(nodes):
     return text
 
 
+def _find_input_link(data_dir, dist_dir, network_dir=None):
+    """Locate input_link.csv for free-flow route times.
+
+    An explicit network_dir is authoritative: the file must be in
+    that folder, and anything else raises FileNotFoundError rather
+    than falling back. The runner always passes its data dir here
+    (preflight already requires input_link.csv there), so a miss
+    means the caller pointed at the wrong build, and quietly picking
+    up ../network beside the choice sets could filter against a
+    different network than the one about to be simulated. Only when
+    no network_dir was given do we search: data_dir is often the
+    choice-sets folder, so try data_dir, dist_dir, and ../network
+    relative to each. Returns the path, or None if the search found
+    nothing."""
+    if network_dir:
+        path = os.path.join(network_dir, "input_link.csv")
+        if not os.path.isfile(path):
+            raise FileNotFoundError(
+                "input_link.csv not found in the explicit network "
+                "directory %s (expected %s). Refusing to fall back "
+                "to a link file beside the choice sets or "
+                "distributions, which could be a different network "
+                "build than the one being simulated; fix "
+                "network_dir / --network-dir." % (network_dir, path))
+        return path
+    candidates = []
+    for base in (data_dir, dist_dir):
+        if base:
+            candidates.append(os.path.join(base, "input_link.csv"))
+            candidates.append(os.path.join(
+                os.path.dirname(os.path.abspath(base)), "network",
+                "input_link.csv"))
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _load_free_flow_times(path):
+    """input_link.csv -> {(u, v): free-flow minutes}, first row wins
+    for duplicate pairs, matching scenarios_ue.load_network_baltimore
+    (including the length/free_speed fallback when free_flow_time is
+    blank)."""
+    freeflow = {}
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        for row in csv.DictReader(fh):
+            try:
+                u = int(float(row["from_node_id"]))
+                v = int(float(row["to_node_id"]))
+                raw = row.get("free_flow_time")
+                fft = (float(raw) if raw else
+                       float(row["length"]) / float(row["free_speed"]) * 60.0)
+            except (ValueError, TypeError, KeyError, ZeroDivisionError):
+                continue
+            if fft > 0 and (u, v) not in freeflow:
+                freeflow[(u, v)] = fft
+    if not freeflow:
+        raise ValueError("no usable free-flow link times in %s" % path)
+    return freeflow
+
+
+def _route_free_flow_min(path, freeflow, cache):
+    """Free-flow minutes for one node path, or None if any link is
+    missing from the network table. Cached per distinct path object
+    (choice-set duplicates are the same list objects); the path is
+    kept in the cache value so its id cannot be reused."""
+    hit = cache.get(id(path))
+    if hit is not None and hit[0] is path:
+        return hit[1]
+    total = 0.0
+    for a, b in zip(path, path[1:]):
+        t = freeflow.get((int(a), int(b)))
+        if t is None:
+            total = None
+            break
+        total += t
+    cache[id(path)] = (path, total)
+    return total
+
+
+def _filter_warmup_enroute(rows, prefs, paths, freeflow, buffer_min):
+    """Keep warmup agents with departure + free-flow route time +
+    buffer_min > 1020 (plus any whose route time is unknown).
+    Returns (rows, prefs, n_unknown_kept). Row order and IDs are
+    untouched, so the result is a subset of the unfiltered group."""
+    dep_col = AGENT_COLUMNS.index("departure_time_in_min")
+    cache = {}
+    kept_rows, kept_prefs = [], []
+    n_unknown = 0
+    for row, pref, path in zip(rows, prefs, paths):
+        ff = _route_free_flow_min(path, freeflow, cache)
+        if ff is None:
+            n_unknown += 1
+        elif row[dep_col] + ff + buffer_min <= INTERNAL_WINDOW[0]:
+            continue
+        kept_rows.append(row)
+        kept_prefs.append(pref)
+    return kept_rows, kept_prefs, n_unknown
+
+
 def _generate_group(rng, units, shares, n, choice, dep_minutes, dep_shares,
-                    id_base, use_unit_nodes=False, window=None):
+                    id_base, use_unit_nodes=False, window=None, return_paths=False):
     """Generate n agents for one group. Returns a list of agent rows
     (tuples in AGENT_COLUMNS order) plus the matching weight prefs.
 
@@ -447,7 +603,7 @@ def _generate_group(rng, units, shares, n, choice, dep_minutes, dep_shares,
     (profile groups) or full uniform departure (EE).
     """
     if n == 0:
-        return [], []
+        return ([], [], []) if return_paths else ([], [])
     sampled_units = rng.choices(units, weights=shares, k=n)
     if dep_minutes is not None:
         sampled_minutes = rng.choices(dep_minutes, weights=dep_shares, k=n)
@@ -465,6 +621,7 @@ def _generate_group(rng, units, shares, n, choice, dep_minutes, dep_shares,
         dep_cap = window[1] - 0.01
     rows = []
     prefs = []
+    collected_paths = [] if return_paths else None
     for i in range(n):
         unit = sampled_units[i]
         od = (unit[0], unit[1])
@@ -490,12 +647,17 @@ def _generate_group(rng, units, shares, n, choice, dep_minutes, dep_shares,
             DEF_PRICING_TYPE, DEF_VALUE_OF_TIME,
         ))
         prefs.append(pref)
-    return rows, prefs
+        if return_paths:
+            collected_paths.append(path)
+    return (rows, prefs, collected_paths) if return_paths else (rows, prefs)
 
 
 def generate_agents(data_dir, dist_dir, n_internal, n_ee, n_warmup,
                     seed, level, out_agent_csv, out_weights_csv,
-                    ee_choice_sets_path=None, ee_window_widened=None):
+                    ee_choice_sets_path=None, ee_window_widened=None,
+                    warmup_enroute_only=False,
+                    warmup_buffer_min=WARMUP_BUFFER_DEFAULT_MIN,
+                    network_dir=None):
     """Generate the agent + weights files for one demand level.
 
     data_dir: folder with choice_sets.pkl.
@@ -510,8 +672,29 @@ def generate_agents(data_dir, dist_dir, n_internal, n_ee, n_warmup,
         never filtered against the internal choice_sets.pkl.
     ee_window_widened: True -> EE departures uniform 960-1080;
         False -> uniform 1020-1080; None (default) -> widened iff
-        n_warmup > 0, matching the runner, which widens the
-        simulation window to 960 exactly when warmup is present.
+        warmup was requested (n_warmup > 0). The runner keys its
+        sandbox widening off the same fact, so the simulation window
+        still starts at 960 even when the still-en-route filter
+        drops every warmup agent but widened EE departures remain.
+
+    warmup_enroute_only: when True, generate the full warmup group
+        (identical RNG calls) and then write only agents predicted
+        to still be traveling at minute 1020, i.e. departure +
+        free-flow route time + warmup_buffer_min > 1020. Kept agents
+        keep their IDs and order, so they are an exact subset of the
+        unfiltered run at the same seed. Default False, which leaves
+        both output files byte-identical to before this option
+        existed. stats["warmup"]["n"] is the count actually written;
+        "n_generated" and "n_dropped_enroute" carry the rest.
+    network_dir: folder with input_link.csv for free-flow times.
+        When given, the file must be there -- no fallback search, so
+        a wrong folder fails loudly instead of filtering against a
+        different network build. When None, searched next to
+        data_dir/dist_dir (see _find_input_link). Only read when the
+        filter is on. Generation also refuses to proceed when more
+        than WARMUP_UNKNOWN_FAIL_SHARE of warmup routes contain a
+        link missing from that file, which in practice means the
+        link file doesn't match the choice sets.
 
     Returns a stats dict: counts per group, OD pairs kept/dropped per
     group, and the departure windows actually used. Raises
@@ -524,8 +707,19 @@ def generate_agents(data_dir, dist_dir, n_internal, n_ee, n_warmup,
         if not isinstance(val, int) or isinstance(val, bool) or val < 0:
             raise ValueError("%s must be a non-negative integer, got %r"
                              % (name, val))
+    # isfinite first: nan < 0 is False, and both nan and inf make
+    # every departure + free flow + buffer comparison keep the
+    # agent, so the filter would silently do nothing while the log
+    # and manifest claimed it ran.
+    if not math.isfinite(warmup_buffer_min) or warmup_buffer_min < 0:
+        raise ValueError("warmup_buffer_min must be finite and >= 0, "
+                         "got %r" % (warmup_buffer_min,))
     if n_internal + n_ee + n_warmup == 0:
         raise ValueError("at least one agent group must be non-zero")
+    if warmup_enroute_only and n_warmup == 0:
+        log("WARNING: the still-en-route warmup filter is on but "
+            "n_warmup is 0, so it has nothing to filter at this "
+            "level")
     choice = load_choice_sets(os.path.join(data_dir, "choice_sets.pkl"))
     rng = _derive_rng(seed, level)
     stats = {"level": int(level), "seed": int(seed),
@@ -638,15 +832,71 @@ def generate_agents(data_dir, dist_dir, n_internal, n_ee, n_warmup,
             shares = [s for _, _, s in dist]
             minutes = [m for m, _ in prof]
             mshares = [s for _, s in prof]
-            rows, prefs = _generate_group(
+            rows, prefs, paths = _generate_group(
                 rng, units, shares, n_warmup, choice, minutes, mshares,
-                id_base=WARMUP_ID_BASE)
+                id_base=WARMUP_ID_BASE, return_paths=True)
+            n_unknown = 0
+            if warmup_enroute_only:
+                link_path = _find_input_link(data_dir, dist_dir,
+                                             network_dir)
+                if link_path is None:
+                    # Only reachable with no explicit network_dir;
+                    # _find_input_link raises on a bad explicit one.
+                    raise FileNotFoundError(
+                        "input_link.csv not found for the warmup "
+                        "still-en-route filter: looked in %s, %s, and "
+                        "../network relative to each. Pass "
+                        "network_dir / --network-dir."
+                        % (data_dir, dist_dir))
+                freeflow = _load_free_flow_times(link_path)
+                rows, prefs, n_unknown = _filter_warmup_enroute(
+                    rows, prefs, paths, freeflow, warmup_buffer_min)
+                unknown_share = n_unknown / float(n_warmup)
+                if unknown_share > WARMUP_UNKNOWN_FAIL_SHARE:
+                    raise ValueError(
+                        "warmup still-en-route filter: %d of %d "
+                        "warmup agents (%.1f%%) have a route "
+                        "containing a link missing from %s, above "
+                        "the %.0f%% limit. Unknown routes are always "
+                        "kept, so at this share the filter would "
+                        "mostly keep everyone; the link file almost "
+                        "certainly doesn't match the choice sets. "
+                        "Check that network_dir and the choice sets "
+                        "come from the same network build."
+                        % (n_unknown, n_warmup,
+                           100.0 * unknown_share, link_path,
+                           100.0 * WARMUP_UNKNOWN_FAIL_SHARE))
+                if unknown_share > WARMUP_UNKNOWN_WARN_SHARE:
+                    log("WARNING: %d of %d warmup agents (%.2f%%) "
+                        "have a route containing a link missing "
+                        "from %s and were kept unconditionally. "
+                        "That should be essentially zero when the "
+                        "choice sets and link file come from the "
+                        "same build, so check the pairing before "
+                        "trusting this level."
+                        % (n_unknown, n_warmup,
+                           100.0 * unknown_share, link_path))
+                log("warmup still-en-route filter: kept %d of %d "
+                    "warmup agents (%.1f%%), dropped %d predicted "
+                    "finished by 17:00 (departure + free-flow route "
+                    "time + %.1f min buffer <= 1020; %d kept with "
+                    "unknown route time; link times from %s)"
+                    % (len(rows), n_warmup,
+                       100.0 * len(rows) / n_warmup,
+                       n_warmup - len(rows), warmup_buffer_min,
+                       n_unknown, link_path))
             total += _write_group(rows, prefs)
-            stats["warmup"] = {"n": n_warmup, "ods_kept": len(dist),
+            stats["warmup"] = {"n": len(rows), "ods_kept": len(dist),
                                "ods_dropped": dropped,
-                               "dropped_share": dropped_share}
-            log("warmup: %d agents, %d OD pairs (%d dropped, no choice set)"
-                % (n_warmup, len(dist), dropped))
+                               "dropped_share": dropped_share,
+                               "n_generated": n_warmup,
+                               "n_dropped_enroute": n_warmup - len(rows),
+                               "n_unknown_route_time": n_unknown,
+                               "enroute_only": bool(warmup_enroute_only),
+                               "buffer_min": warmup_buffer_min}
+            log("warmup: %d agents written (%d generated), %d OD "
+                "pairs (%d dropped, no choice set)"
+                % (len(rows), n_warmup, len(dist), dropped))
         else:
             stats["warmup"] = {"n": 0, "ods_kept": 0, "ods_dropped": 0,
                            "dropped_share": 0.0}
@@ -689,12 +939,30 @@ def main(argv=None):
     ap.add_argument("--ee-window", choices=("auto", "peak", "widened"),
                     default="auto",
                     help="EE departure window: auto = 960-1080 when "
-                         "warmup agents are present else 1020-1080; "
+                         "warmup agents were requested else 1020-1080; "
                          "peak = 1020-1080; widened = 960-1080 "
                          "(requires the simulation window widened "
                          "to 960)")
     ap.add_argument("--n-warmup", type=int, default=0,
                     help="warmup agents (departures 960-1019)")
+    ap.add_argument("--warmup-enroute-only", action="store_true",
+                    help="generate the full warmup group, then keep "
+                         "only agents predicted to still be traveling "
+                         "at 17:00 (departure + free-flow route time "
+                         "+ --warmup-buffer-min > 1020). Kept agents "
+                         "are an exact subset of the unfiltered run.")
+    # Default None, not the real default, so main() can tell an
+    # explicit buffer from no buffer at all and reject one given
+    # without the filter flag (it would otherwise do nothing).
+    ap.add_argument("--warmup-buffer-min", type=float, default=None,
+                    help="congestion buffer in minutes for "
+                         "--warmup-enroute-only, which it requires "
+                         "(default: %s)" % WARMUP_BUFFER_DEFAULT_MIN)
+    ap.add_argument("--network-dir", default=None,
+                    help="folder with input_link.csv; when given the "
+                         "file must be there, with no fallback search "
+                         "(default: search data-dir, dist-dir, and "
+                         "../network)")
     ap.add_argument("--seed", type=int, default=42,
                     help="run seed (drives all randomness)")
     ap.add_argument("--level", type=int, default=0,
@@ -705,6 +973,15 @@ def main(argv=None):
     ap.add_argument("--out-weights", required=True,
                     help="output agent_weights.csv path")
     args = ap.parse_args(argv)
+    if args.warmup_buffer_min is not None \
+            and not args.warmup_enroute_only:
+        print("ERROR: --warmup-buffer-min only means something with "
+              "--warmup-enroute-only; without the filter the full "
+              "warmup group is written and the buffer would be "
+              "silently ignored.", file=sys.stderr)
+        return 2
+    if args.warmup_buffer_min is None:
+        args.warmup_buffer_min = WARMUP_BUFFER_DEFAULT_MIN
     try:
         widened = {"auto": None, "peak": False,
                    "widened": True}[args.ee_window]
@@ -713,7 +990,10 @@ def main(argv=None):
             args.n_warmup, args.seed, args.level,
             args.out_agent, args.out_weights,
             ee_choice_sets_path=args.ee_choice_sets,
-            ee_window_widened=widened)
+            ee_window_widened=widened,
+            warmup_enroute_only=args.warmup_enroute_only,
+            warmup_buffer_min=args.warmup_buffer_min,
+            network_dir=args.network_dir)
     except (FileNotFoundError, ValueError) as e:
         print("ERROR: %s" % e, file=sys.stderr)
         return 1

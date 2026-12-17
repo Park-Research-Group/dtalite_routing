@@ -68,7 +68,9 @@ Baltimore (--network baltimore; same tests, Baltimore sets):
   warmup agents as internal agents). The
   generated file is injected as input_agent_initial.csv and the
   generated weights as agent_weights.csv; demand scaling is not used
-  (exact counts). The distribution CSVs live in --dist-dir (default:
+  (exact counts, except that the opt-in --warmup-enroute-only filter
+  writes only the warmup agents predicted to still be traveling at
+  17:00). The distribution CSVs live in --dist-dir (default:
   the data dir). --mode calibration runs ONLY the UE job (the UE-only
   validation / GEH sweep path); --mode test (default) runs the full
   Test 1 battery exactly as v1.1 does. Background (EE/warmup) traffic
@@ -112,6 +114,7 @@ import argparse
 import concurrent.futures
 import csv
 import glob
+import math
 import os
 import queue
 import re
@@ -688,11 +691,16 @@ def sample_level(pool_file, seed, level, out_csv, n=None):
     return out_csv
 
 def generate_level(data_dir, dist_dir, seed, level, n_internal, n_ee,
-                   n_warmup, out_csv, out_weights_csv, choice_dir=None):
-    """Generate exactly the requested agent counts for one level into
-    out_csv (agent file) and out_weights_csv (weights file), using
+                   n_warmup, out_csv, out_weights_csv, choice_dir=None,
+                   warmup_enroute_only=False, warmup_buffer_min=10.0):
+    """Generate the requested agent counts for one level into out_csv
+    (agent file) and out_weights_csv (weights file), using
     agent_generation.py (built by the Phase 2 agent-creation layer;
-    it must sit next to this file). The RNG is derived from
+    it must sit next to this file). Internal and EE counts are
+    exact, and so is warmup unless warmup_enroute_only is on, in
+    which case only the warmup agents predicted to still be
+    traveling at 17:00 are written and stats carries the count that
+    actually landed in the file. The RNG is derived from
     (seed, level), so each level is an independent draw.
 
     Tries an import first, then falls back to invoking
@@ -710,9 +718,21 @@ def generate_level(data_dir, dist_dir, seed, level, n_internal, n_ee,
     # through as choice_dir; default keeps the flat layout.
     choice_dir = choice_dir or data_dir
     total = n_internal + n_ee + n_warmup
-    log("generating %d agents (internal %d, EE %d, warmup %d; seed %d, "
-        "level %d) -> %s"
-        % (total, n_internal, n_ee, n_warmup, seed, level, out_csv))
+    if warmup_enroute_only:
+        # Say "requested" out loud: the filter drops part of the
+        # warmup group after generating it, so the total below is
+        # not what will be in the file. The actual count is logged
+        # once generation finishes.
+        log("generating %d requested agents (internal %d, EE %d, "
+            "warmup %d before the still-en-route filter, buffer %s "
+            "min; seed %d, level %d) -> %s"
+            % (total, n_internal, n_ee, n_warmup, warmup_buffer_min,
+               seed, level, out_csv))
+    else:
+        log("generating %d agents (internal %d, EE %d, warmup %d; "
+            "seed %d, level %d) -> %s"
+            % (total, n_internal, n_ee, n_warmup, seed, level,
+               out_csv))
     try:
         import agent_generation
     except ImportError:
@@ -730,7 +750,11 @@ def generate_level(data_dir, dist_dir, seed, level, n_internal, n_ee,
                "--n-warmup", str(n_warmup),
                "--seed", str(seed), "--level", str(level),
                "--out-agent", out_csv,
-               "--out-weights", out_weights_csv]
+               "--out-weights", out_weights_csv,
+               "--network-dir", data_dir]
+        if warmup_enroute_only:
+            cmd += ["--warmup-enroute-only",
+                    "--warmup-buffer-min", str(warmup_buffer_min)]
         rc = subprocess.run(cmd).returncode
         if rc != 0:
             raise RuntimeError(
@@ -738,12 +762,16 @@ def generate_level(data_dir, dist_dir, seed, level, n_internal, n_ee,
                 "see its output above" % (rc, seed, level))
         stats = {"internal": {"n": n_internal},
                  "ee": {"n": n_ee},
-                 "warmup": {"n": n_warmup}, "total": total}
+                 "warmup": {"n": n_warmup, "n_generated": n_warmup},
+                 "total": total, "_subprocess": True}
     else:
         try:
             stats = agent_generation.generate_agents(
                 choice_dir, dist_dir, n_internal, n_ee, n_warmup,
-                seed, level, out_csv, out_weights_csv)
+                seed, level, out_csv, out_weights_csv,
+                warmup_enroute_only=warmup_enroute_only,
+                warmup_buffer_min=warmup_buffer_min,
+                network_dir=data_dir)
         except Exception as e:
             raise RuntimeError(
                 "generate_agents() failed for seed %d level %d: %s"
@@ -753,6 +781,50 @@ def generate_level(data_dir, dist_dir, seed, level, n_internal, n_ee,
             "agent generation produced no output file for seed %d "
             "level %d" % (seed, level))
     n_out = count_csv_rows(out_csv)
+    if stats.get("_subprocess"):
+        # The subprocess returns no stats, so count the ID bands in
+        # the file it actually wrote and check them against the
+        # request. Deriving warmup as "rows minus internal minus EE"
+        # instead would compare the file against itself: a truncated
+        # or wrong-composition file would sail through, possibly
+        # with a negative warmup count, and the run would simulate
+        # whatever happened to be there. Internal and EE must be
+        # exact either way. Warmup must be exact with the filter
+        # off, and within 0..requested with it on, since the filter
+        # only ever drops generated warmup agents.
+        got_internal, got_ee, got_warmup = _strict_id_band_counts(
+            out_csv)
+        problems = []
+        if got_internal != n_internal:
+            problems.append("internal %d (requested %d)"
+                            % (got_internal, n_internal))
+        if got_ee != n_ee:
+            problems.append("EE %d (requested %d)" % (got_ee, n_ee))
+        if warmup_enroute_only:
+            if not 0 <= got_warmup <= n_warmup:
+                problems.append(
+                    "warmup %d (filter can only keep 0..%d of the "
+                    "requested agents)" % (got_warmup, n_warmup))
+        elif got_warmup != n_warmup:
+            problems.append("warmup %d (requested %d)"
+                            % (got_warmup, n_warmup))
+        if problems:
+            raise RuntimeError(
+                "agent_generation.py subprocess wrote the wrong "
+                "agents for level %d (seed %d): %s. The file holds "
+                "%d rows by ID band (internal %d, EE %d, warmup %d) "
+                "against a request for internal %d, EE %d, warmup "
+                "%d%s; refusing to simulate it."
+                % (level, seed, "; ".join(problems),
+                   got_internal + got_ee + got_warmup,
+                   got_internal, got_ee, got_warmup,
+                   n_internal, n_ee, n_warmup,
+                   " before the still-en-route filter"
+                   if warmup_enroute_only else ""))
+        stats["warmup"]["n"] = got_warmup
+        stats["warmup"]["n_dropped_enroute"] = n_warmup - got_warmup
+        stats["total"] = got_internal + got_ee + got_warmup
+    total = stats.get("total", total)
     if n_out != total:
         raise RuntimeError(
             "agent generation produced %d agent rows for level %d "
@@ -881,9 +953,10 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
                                for k, v in dta_settings_overrides.items())))
 
     if demand_window_start is not None:
-        # Warmup present: the demand file's loading window must start
-        # at 960 too, matching the widened DTASettings window above.
-        # (The converter writes 1020-1080; without this the warmup
+        # Agents depart before 1020 (warmup, or EE drawn over the
+        # widened window): the demand file's loading window must
+        # start at 960 too, matching the widened DTASettings window
+        # above. (The converter writes 1020-1080; without this the
         # agents departing 960-1019 are never loaded.)
         if HERE not in sys.path:
             sys.path.insert(0, HERE)
@@ -928,20 +1001,54 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
     return sandbox
 
 
+def _level_needs_960_window(info):
+    """True when a generated level can hold departures before 1020.
+
+    info is a gen_info entry: (n_internal, n_ee, n_warmup_written,
+    n_warmup_requested), or None in pool mode. Two groups can depart
+    early, and generation decides them differently, so both have to
+    be checked here rather than just looking at the warmup count in
+    the file:
+
+    - Warmup agents actually written depart 960-1019 by construction.
+    - EE agents depart uniformly over 960-1080 whenever warmup was
+      *requested*, because agent_generation keys its widened EE
+      window off n_warmup > 0 and this runner never overrides that
+      choice. The still-en-route filter runs after EE generation and
+      can drop every warmup agent, which leaves EE departures before
+      1020 in a file with no warmup at all. Keying the sandbox
+      window off the written warmup count alone put those EE agents
+      outside a 1020 window -- the mismatch that made DTALite exit
+      early with empty output in Test 2.
+
+    With the filter off, written and requested warmup are the same
+    number, so this agrees with the old warmup-present check exactly.
+    A three-element entry (nothing produces one now) is read as
+    written == requested."""
+    if not info:
+        return False
+    n_ee, warmup_written = info[1], info[2]
+    warmup_requested = info[3] if len(info) > 3 else warmup_written
+    return warmup_written > 0 or (n_ee > 0 and warmup_requested > 0)
+
+
 def baltimore_settings_overrides(network, scale_factor=1.0, warmup=False):
     """DTASettings.txt patches for one sandbox ({key: value}).
 
     Baltimore: emissions ON (the converter writes output_emission_data=0
     into baltimore_files/DTASettings.txt) and, for above-pool Test 3
-    levels, the demand scaling factor. When warmup agents are present
-    (warmup=True), the simulation window is widened to start at 960:
-    the converter writes simulation_start_time_in_min=1020 and
+    levels, the demand scaling factor. When the level can hold
+    departures before 1020 (warmup=True, decided by
+    _level_needs_960_window -- warmup in the file, or EE drawn over
+    the widened window even if the filter dropped all the warmup),
+    the simulation window is widened to start at 960: the converter
+    writes simulation_start_time_in_min=1020 and
     demand_loading_start_time_in_min=1020 (Halbert used 900-1200), but
     warmup departs 960-1019, so without this DTALite never loads the
     warmup agents and exits early with empty output -- the same failure
-    the EE 960-1080 departures caused in Test 2. The widening only
-    applies when warmup is actually present; runs with
-    --warmup-agents 0 keep the 1020 window. The reaction window
+    the EE 960-1080 departures caused in Test 2. Runs with no warmup
+    requested keep the 1020 window, since their EE departures stay in
+    the peak hour too. The reaction window
     (netconfig TIME_START=1020, 60 periods) is unchanged -- it still
     covers the 1020-1079 peak hour -- and the GEH hour columns are
     clock hours, so the widening does not shift them. Sioux Falls: no
@@ -1418,6 +1525,52 @@ def agent_band_counts(path):
                     counts[3] += 1
     except OSError:
         return (0, 0, 0, 0)
+    return tuple(counts)
+
+
+def _strict_id_band_counts(path):
+    """(n_internal, n_ee, n_warmup) in a generated agent file, for
+    validating a generation subprocess's output.
+
+    Deliberately stricter than agent_band_counts, which serves
+    summaries and treats an unparsable ID as internal and a missing
+    column as zeros. Here those cases raise RuntimeError instead:
+    the whole point is to catch a subprocess that wrote something
+    other than what was asked for, and quietly reclassifying its
+    rows would hide exactly that. Streamed, since Baltimore agent
+    files run past a gigabyte."""
+    counts = [0, 0, 0]
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        reader = csv.reader(f)
+        header = next(reader, None)
+        if not header:
+            raise RuntimeError("generated agent file is empty: %s"
+                               % path)
+        names = [c.strip().lower() for c in header]
+        if "agent_id" not in names:
+            raise RuntimeError("generated agent file %s has no "
+                               "agent_id column (header: %s)"
+                               % (path, header))
+        aid_i = names.index("agent_id")
+        for lineno, row in enumerate(reader, start=2):
+            if not row:
+                continue    # blank line; the row-count check catches it
+            try:
+                aid = int(row[aid_i].strip())
+            except (IndexError, ValueError):
+                raise RuntimeError(
+                    "generated agent file %s line %d has no integer "
+                    "agent_id: %r" % (path, lineno, row[:3]))
+            if aid <= 0:
+                raise RuntimeError(
+                    "generated agent file %s line %d has a "
+                    "non-positive agent_id %d" % (path, lineno, aid))
+            if aid >= WARMUP_ID_MIN:
+                counts[2] += 1
+            elif aid >= BACKGROUND_ID_MIN:
+                counts[1] += 1
+            else:
+                counts[0] += 1
     return tuple(counts)
 
 
@@ -2496,6 +2649,13 @@ def write_run_manifest(results_root, args, tests, data_dir, status,
                              % args.warmup_scale)
             lines.append("dist_dir: %s"
                          % (args.dist_dir or data_dir))
+            if getattr(args, "warmup_enroute_only", False):
+                lines.append(
+                    "warmup_filter: still-en-route only (departure + "
+                    "free-flow route time + %s min buffer > 1020); "
+                    "warmup counts in generated_levels are the "
+                    "agents actually written, requested counts in "
+                    "parentheses" % args.warmup_buffer_min)
         lines.append("")
         lines.append("Demand and network (read from the input files):")
         lines.append("pool_agents: %s" % _manifest_val(agents))
@@ -2525,12 +2685,28 @@ def write_run_manifest(results_root, args, tests, data_dir, status,
                 lines.append("generated_levels: %s"
                              % ", ".join(
                                  "level %d: internal %d + EE %d + warmup "
-                                 "%d = %d agents"
+                                 "%d%s = %d agents"
                                  % (lv, gen_info[lv][0], gen_info[lv][1],
-                                    gen_info[lv][2], c)
+                                    gen_info[lv][2],
+                                    (" (of %d requested)"
+                                     % gen_info[lv][3])
+                                    if len(gen_info[lv]) > 3
+                                    and gen_info[lv][3] != gen_info[lv][2]
+                                    else "",
+                                    c)
                                  for lv, c in sorted(sample_counts.items())))
-                lines.append("demand_scaling: none (parametric generation "
-                             "produces exact counts)")
+                if getattr(args, "warmup_enroute_only", False):
+                    lines.append(
+                        "demand_scaling: none (parametric generation "
+                        "produces exact internal and EE counts; warmup "
+                        "was generated exactly and then cut down by "
+                        "the still-en-route filter, so the warmup "
+                        "counts above are the agents actually written, "
+                        "with the requested count in parentheses where "
+                        "the two differ)")
+                else:
+                    lines.append("demand_scaling: none (parametric "
+                                 "generation produces exact counts)")
             else:
                 lines.append("sampled_levels: %s"
                              % ", ".join("%d agents (level %d)" % (c, lv)
@@ -2567,7 +2743,7 @@ def write_run_manifest(results_root, args, tests, data_dir, status,
                      % ", ".join(str(t) for t in tests))
         def _baseline_desc():
             if gen_info is not None and BASELINE_LEVEL in gen_info:
-                gi, ge, gw = gen_info[BASELINE_LEVEL]
+                gi, ge, gw = gen_info[BASELINE_LEVEL][:3]
                 return ("%d internal agents (+ %d EE + %d warmup = %d total)"
                         % (gi, ge, gw, gi + ge + gw))
             return "%d agents" % BASELINE_LEVEL
@@ -3138,7 +3314,10 @@ def parse_args(argv=None):
     ap.add_argument("--ee-agents", type=int, default=0,
                     help="EE agents per level in parametric mode "
                          "(default: 0). Fixed across levels; departures "
-                         "uniform 1020-1080 (peak hour only; the simulation window starts at 1020).")
+                         "uniform 960-1080 when warmup was requested "
+                         "(the sandbox windows widen to match, even if "
+                         "the still-en-route filter drops all the "
+                         "warmup), else 1020-1080.")
     ap.add_argument("--warmup-agents", type=int, default=None,
                     help="warmup agents per level in parametric mode, "
                          "overrides --warmup-scale when given.")
@@ -3151,6 +3330,22 @@ def parse_args(argv=None):
                          "departs 960-1019, outside the 1020 simulation "
                          "window unless it is widened). Ignored when "
                          "--warmup-agents is given.")
+    ap.add_argument("--warmup-enroute-only", action="store_true",
+                    help="keep only warmup agents predicted to still "
+                         "be traveling at 17:00 (departure + "
+                         "free-flow route time + buffer > 1020). The "
+                         "full warmup group is generated first, so "
+                         "kept agents are an exact subset of the "
+                         "unfiltered run at the same seed. Parametric "
+                         "mode only: it needs --agents and a nonzero "
+                         "warmup request, and anything else is an "
+                         "error rather than a silent no-op.")
+    # Default None, not 10, so main() can tell an explicit buffer
+    # from no buffer at all and reject one given without the filter.
+    ap.add_argument("--warmup-buffer-min", type=float, default=None,
+                    help="congestion buffer in minutes for "
+                         "--warmup-enroute-only, which it requires "
+                         "(default: 10)")
     ap.add_argument("--mode", default="test",
                     choices=["test", "calibration"],
                     help="test (default): the full Test 1 battery. "
@@ -3229,6 +3424,44 @@ def main(argv=None):
     if args.warmup_scale < 0:
         print("ERROR: --warmup-scale must be >= 0 (got %s)"
               % args.warmup_scale, file=sys.stderr)
+        sys.exit(2)
+    # The still-en-route filter only exists inside parametric
+    # generation, and these runs are far too long to discover at the
+    # end that the flag did nothing. Every combination that would
+    # make it (or its buffer) a silent no-op is an error up front,
+    # before any file is touched.
+    if args.warmup_buffer_min is not None \
+            and not args.warmup_enroute_only:
+        print("ERROR: --warmup-buffer-min only means something with "
+              "--warmup-enroute-only; without the filter the full "
+              "warmup group is written and the buffer would be "
+              "silently ignored.", file=sys.stderr)
+        sys.exit(2)
+    if args.warmup_buffer_min is None:
+        args.warmup_buffer_min = 10.0
+    # isfinite first: nan < 0 is False, and both nan and inf make
+    # the filter keep every warmup agent while the manifest claims
+    # it ran. agent_generation checks this too, but failing here
+    # costs nothing and names the flag the user actually passed.
+    if not math.isfinite(args.warmup_buffer_min) \
+            or args.warmup_buffer_min < 0:
+        print("ERROR: --warmup-buffer-min must be finite and >= 0, "
+              "got %s" % args.warmup_buffer_min, file=sys.stderr)
+        sys.exit(2)
+    if args.warmup_enroute_only and args.agents is None:
+        print("ERROR: --warmup-enroute-only needs parametric mode "
+              "(--agents). Pool mode samples a fixed agent file and "
+              "injects no warmup group, so the filter would do "
+              "nothing while the run looked like a reduced one.",
+              file=sys.stderr)
+        sys.exit(2)
+    if args.warmup_enroute_only and (
+            args.warmup_agents == 0
+            or (args.warmup_agents is None
+                and args.warmup_scale == 0)):
+        print("ERROR: --warmup-enroute-only needs warmup agents to "
+              "filter; pass --warmup-agents or a nonzero "
+              "--warmup-scale.", file=sys.stderr)
         sys.exit(2)
     if args.agents is not None:
         _raw = list(argv) if argv is not None else sys.argv[1:]
@@ -3408,9 +3641,10 @@ def main(argv=None):
     if args.agents is not None:
         # v1.2 parametric generation: generate agents per level from
         # the OD distributions instead of sampling from a pool file.
-        # Exact counts, no demand scaling. The generated agent file
-        # is injected as input_agent_initial.csv and the generated
-        # weights as agent_weights.csv (see setup_sandbox).
+        # Exact counts and no demand scaling, apart from the warmup
+        # agents the still-en-route filter may drop. The generated
+        # agent file is injected as input_agent_initial.csv and the
+        # generated weights as agent_weights.csv (see setup_sandbox).
         dist_dir = (os.path.abspath(args.dist_dir) if args.dist_dir
                     else data_dir)
         if not os.path.isdir(dist_dir):
@@ -3436,13 +3670,26 @@ def main(argv=None):
                 _, _, stats = generate_level(
                     data_dir, dist_dir, args.seed, lv,
                     n_internal, n_ee, n_warmup, out_csv, out_w,
-                    choice_dir=choice_dir)
+                    choice_dir=choice_dir,
+                    warmup_enroute_only=args.warmup_enroute_only,
+                    warmup_buffer_min=args.warmup_buffer_min)
                 samples[lv] = out_csv
                 weights_samples[lv] = out_w
-                total = n_internal + n_ee + n_warmup
+                # Actual counts: the still-en-route filter may have
+                # dropped warmup agents that finish before 17:00.
+                n_warmup_actual = stats["warmup"]["n"]
+                total = stats.get(
+                    "total", n_internal + n_ee + n_warmup_actual)
                 sample_counts[lv] = total
                 scale_factors[lv] = 1.0
-                gen_info[lv] = (n_internal, n_ee, n_warmup)
+                gen_info[lv] = (n_internal, n_ee, n_warmup_actual,
+                                n_warmup)
+                if n_warmup_actual == 0 and n_ee > 0 and n_warmup > 0:
+                    log("level %d: the filter kept no warmup agents, "
+                        "but the %d EE agents were drawn over "
+                        "960-1080 because warmup was requested, so "
+                        "the simulation and demand windows still "
+                        "start at 960" % (lv, n_ee))
         except RuntimeError as e:
             print("ERROR: agent generation failed: %s" % e,
                   file=sys.stderr)
@@ -3585,22 +3832,28 @@ def main(argv=None):
     for key, job in jobs.items():
         job["network"] = args.network
 
-    def _warmup_for(level):
-        # True when this level actually generates warmup agents
-        # (parametric mode only; pool mode has no warmup injection).
+    def _needs_960_window(level):
+        # True when this level can hold departures before 1020:
+        # warmup in the file, or EE agents drawn over the widened
+        # 960-1080 window because warmup was requested, even if the
+        # still-en-route filter then dropped every warmup agent (see
+        # _level_needs_960_window). Parametric mode only; pool mode
+        # has no warmup or EE injection. DTASettings and the demand
+        # file list both go through here, so the two windows can't
+        # disagree with each other or with generation.
         if args.agents is not None:
-            return gen_info.get(level, (0, 0, 0))[2] > 0
+            return _level_needs_960_window(gen_info.get(level))
         return False
 
     def _overrides_for(level):
         return baltimore_settings_overrides(
             args.network, scale_factors.get(level, 1.0),
-            warmup=_warmup_for(level))
+            warmup=_needs_960_window(level))
 
     def _window_start_for(level):
-        # Widen the demand window to 960 only when warmup is present;
-        # runs with --warmup-agents 0 keep the 1020 window.
-        return 960 if _warmup_for(level) else None
+        # Widen the demand window to 960 whenever departures can
+        # precede 1020; runs with no warmup requested keep 1020.
+        return 960 if _needs_960_window(level) else None
 
     try:
         for key, job in jobs.items():
