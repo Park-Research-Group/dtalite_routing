@@ -66,6 +66,7 @@ Usage:
 """
 
 import argparse
+import gc
 import csv
 import io
 import os
@@ -78,9 +79,29 @@ from pathlib import Path
 import netconfig
 
 import engine as _engine_mod
+import resource_profiler
 import numpy as np
 import pandas as pd
 import scipy.io as sio
+
+
+def _call_timeout_default(baltimore, siouxfalls_s):
+    """Per-call DTALite budget when --timeout wasn't given.
+
+    Baltimore matches progress.dtalite_timeout at 2 h -- the same call
+    shouldn't get a different budget depending on which script makes it
+    -- and DTALITE_CALL_TIMEOUT_S overrides both. Sioux Falls keeps
+    this script's own long-standing default.
+    """
+    raw = os.environ.get("DTALITE_CALL_TIMEOUT_S")
+    if raw:
+        try:
+            override = float(raw)
+        except ValueError:
+            override = 0.0
+        if override > 0:
+            return override
+    return 7200 if baltimore else siouxfalls_s
 
 
 class UEError(Exception):
@@ -510,6 +531,29 @@ class _FlatRoutes:
             offsets.append(offsets[-1] + len(key))
         self.offsets = np.array(offsets, dtype=np.int64)
 
+    def slot_nodes(self, slot):
+        """The node array for one slot, duplicates included."""
+        j = self.slot_to_distinct[slot]
+        return self.nodes[self.offsets[j]:self.offsets[j + 1]]
+
+    def slot_string(self, slot):
+        return ";".join(str(int(x)) for x in self.slot_nodes(slot)) + ";"
+
+    def first_slot_by_nodes(self):
+        """{node tuple: first slot holding it}, Step 0's lookup.
+
+        Built from the distinct routes, so a route repeated for
+        multiplicity is hashed once and still maps to the first slot
+        that holds it, which is what setdefault over the full slot
+        list gave.
+        """
+        first = {}
+        for slot, j in enumerate(self.slot_to_distinct):
+            first.setdefault(j, slot)
+        return {tuple(int(x) for x in
+                      self.nodes[self.offsets[j]:self.offsets[j + 1]]): slot
+                for j, slot in first.items()}
+
     def slot_tts(self, link_time, freeflow, log=None):
         distinct_tts = [
             _route_time_flat(
@@ -574,7 +618,8 @@ def dtalite_command(data_dir, exe_override, log):
                   "(need ./DTALite, or DTALite.exe plus wine)" % data_dir)
 
 
-def run_dtalite(data_dir, exe_override, timeout_s, log, engine=None):
+def run_dtalite(data_dir, exe_override, timeout_s, log, engine=None,
+                iteration=None):
     if _engine_mod.resolve(engine) == "pysim":
         try:
             _engine_mod.pysim_command(data_dir)
@@ -596,7 +641,8 @@ def run_dtalite(data_dir, exe_override, timeout_s, log, engine=None):
             _engine_mod.pysim_command(data_dir)))
         t0 = time.time()
         try:
-            _engine_mod.run_pysim(data_dir, timeout_s, "scenarios_ue")
+            _engine_mod.run_pysim(data_dir, timeout_s, "scenarios_ue",
+                                  iteration=iteration)
         except RuntimeError as exc:
             raise UEError(str(exc))
         log("PySim finished in %.0f s" % (time.time() - t0))
@@ -608,8 +654,10 @@ def run_dtalite(data_dir, exe_override, timeout_s, log, engine=None):
     log("running DTALite (%s) ..." % " ".join(cmd))
     t0 = time.time()
     try:
-        proc = subprocess.run(cmd, cwd=str(data_dir), stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=timeout_s)
+        proc = resource_profiler.run_subprocess(
+            cmd, phase="dtalite_ue", iteration=iteration,
+            cwd=str(data_dir), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=timeout_s)
     except subprocess.TimeoutExpired:
         raise UEError("DTALite timed out after %d seconds" % timeout_s)
     except OSError as exc:
@@ -939,9 +987,10 @@ def main(argv=None):
                         help="simulation engine: pysim (default) or dtalite")
     parser.add_argument("--timeout", type=int, default=None,
                         help="seconds to wait for one DTALite run "
-                             "(default: 3600 Sioux Falls, 5400 Baltimore -- "
-                             "a Baltimore call runs ~33 min; 3600 s would "
-                             "cut a slow iteration short)")
+                             "(default: 3600 Sioux Falls, 7200 Baltimore, or "
+                             "DTALITE_CALL_TIMEOUT_S -- a 700k-agent "
+                             "Baltimore iteration ran ~58 min with emissions "
+                             "on, so the old caps had no margin)")
     args = parser.parse_args(argv)
     if not args.data_dir:
         parser.error("--data-dir is required: pass a writable sandbox copy of the DTALite inputs (DTALite_Files/ is read-only)")
@@ -949,7 +998,7 @@ def main(argv=None):
     netconfig.configure(args.network)
 
     if args.timeout is None:
-        args.timeout = 5400 if netconfig.is_baltimore() else 3600
+        args.timeout = _call_timeout_default(netconfig.is_baltimore(), 3600)
 
     data_dir = Path(args.data_dir)
     result_dir = Path(args.result_dir)
@@ -1004,6 +1053,16 @@ def _run(args, data_dir, result_dir, log, t_start):
     # Baltimore scale). Slot multiplicity is preserved via
     # slot_to_distinct expansion in slot_tts().
     od_flat = [_FlatRoutes(routes) for routes in od_routes]
+    # The flat arrays hold every route now, including the strings and
+    # endpoints the input writer needs, so the list-of-lists copy can go
+    # before the demand table arrives.  At Baltimore scale that copy is
+    # the single biggest thing in the process: a Python int per node of
+    # every slot, duplicates and all, against four bytes per node of
+    # each distinct route here.
+    del od_routes
+    gc.collect()
+    resource_profiler.snapshot("choice_set_loaded",
+                               duration_s=time.time() - t_start)
 
     template = pd.read_csv(dem_path)
     agent_col, origin_col, dest_col, path_col, dep_col = detect_columns(template, log)
@@ -1064,11 +1123,12 @@ def _run(args, data_dir, result_dir, log, t_start):
     # collapsed distributed endpoints onto one route/endpoint pair per
     # zone pair and discarded slot multiplicity. Only a template path
     # matching no slot falls back to free-flow-shortest (counted loudly).
-    slot_lookup = {}
-    for od_idx, routes in enumerate(od_routes):
-        slot_lookup[od_idx] = {}
-        for r, nodes in enumerate(routes):
-            slot_lookup[od_idx].setdefault(tuple(nodes), r)
+    # Only the zone pairs switchable agents actually sit on need a
+    # lookup, and it comes from the flat distinct routes rather than a
+    # tuple per slot of the whole 161,117-key choice set.
+    slot_lookup = {int(od): od_flat[int(od)].first_slot_by_nodes()
+                   for od in np.unique(agent_od[switchable])}
+    _step0_t0 = time.time()
     n_matched = n_fallback = 0
     ff_best_cache = {}
     # Group switchable agents by (OD, template string): parse and
@@ -1109,6 +1169,17 @@ def _run(args, data_dir, result_dir, log, t_start):
         log("warning: %d switchable agents' template paths matched no "
             "choice-set slot; their endpoints were NOT preserved"
             % n_fallback)
+    # Step 0 is the only reader of the slot lookup and the grouping, and
+    # a switchable agent's template string has done its work once its
+    # slot is known.  Non-switchable agents keep theirs, because every
+    # input write and the final routes file still need it verbatim.
+    del slot_lookup, _step0_groups, ff_best_cache
+    for _i in np.flatnonzero(switchable):
+        template_paths[_i] = ""
+    gc.collect()
+    resource_profiler.snapshot("ue_step0", iteration=0,
+                               duration_s=time.time() - _step0_t0,
+                               matched=n_matched, fallback=n_fallback)
 
     # Path strings cached per (OD, slot); template strings shared.
     _slot_path_str = {}
@@ -1117,7 +1188,7 @@ def _run(args, data_dir, result_dir, log, t_start):
         key = (od, slot)
         txt = _slot_path_str.get(key)
         if txt is None:
-            txt = ";".join(str(x) for x in od_routes[od][slot]) + ";"
+            txt = od_flat[od].slot_string(slot)
             _slot_path_str[key] = txt
         return txt
 
@@ -1182,6 +1253,21 @@ def _run(args, data_dir, result_dir, log, t_start):
         else:
             _rendered.append(("dynamic", _payload))
 
+    # The demand DataFrame has given up everything the writer needs:
+    # static segments are rendered text, paths live in template_paths or
+    # the flat routes, and all that's left is the endpoint columns, kept
+    # here as small numeric frames plus a one-row dtype sample each so
+    # the formatting below stays pandas' own.  Dropping the frame frees
+    # its copy of every path string before the first DTALite call.
+    _endpoint_frames = {}
+    _endpoint_samples = {}
+    for _col in (_from_node_col, _to_node_col):
+        if _col is not None:
+            _endpoint_frames[_col] = template[[_col]].copy()
+            _endpoint_samples[_col] = template[_col].to_numpy(copy=True)[:1]
+    del template, origins, dests, _o, _d, _valid
+    gc.collect()
+
     def _csv_field(txt):
         # pandas to_csv default quoting is csv.QUOTE_MINIMAL.
         if not any(ch in txt for ch in ',\"\n\r'):
@@ -1204,7 +1290,7 @@ def _run(args, data_dir, result_dir, log, t_start):
                 else:
                     col = (_from_node_col if kind == "from_node"
                            else _to_node_col)
-                    txt = _strip_eol(template[[col]].iloc[[i]].to_csv(
+                    txt = _strip_eol(_endpoint_frames[col].iloc[[i]].to_csv(
                         index=False, header=False, lineterminator=""))
                 _field_cache[key] = txt
             return txt
@@ -1217,13 +1303,13 @@ def _run(args, data_dir, result_dir, log, t_start):
             else:
                 col = (_from_node_col if kind == "from_node"
                        else _to_node_col)
-                node = (od_routes[od][slot][0] if kind == "from_node"
-                        else od_routes[od][slot][-1])
+                _nodes = od_flat[od].slot_nodes(slot)
+                node = int(_nodes[0] if kind == "from_node" else _nodes[-1])
                 # Replicate the old dtype coercion: the value was
                 # assigned into a copy of the template column array,
                 # then formatted by to_csv. Format a one-row Series
                 # built the same way so float/object text matches.
-                vals = template[col].to_numpy(copy=True)[:1]
+                vals = _endpoint_samples[col].copy()
                 vals[0] = node
                 txt = _strip_eol(pd.Series(vals).to_csv(
                     index=False, header=False, lineterminator=""))
@@ -1231,22 +1317,29 @@ def _run(args, data_dir, result_dir, log, t_start):
         return txt
 
     def write_input():
-        lines = [_header]
-        for i in range(n_agents):
-            parts = []
-            for kind, payload in _rendered:
-                if kind == "static":
-                    parts.append(payload[i])
-                else:
-                    parts.append(_dynamic_field(payload, i))
-            lines.append(",".join(parts) + "\r\n")
+        # Streamed a row at a time.  The list of finished lines this
+        # replaces held the whole input file in memory again, on top of
+        # the rendered segments it was built from, right before DTALite
+        # started allocating its own arrays.
         with open(data_dir / "input_agent.csv", "w",
                   encoding="utf-8", newline="") as fh:
-            fh.writelines(lines)
+            fh.write(_header)
+            for i in range(n_agents):
+                parts = []
+                for kind, payload in _rendered:
+                    if kind == "static":
+                        parts.append(payload[i])
+                    else:
+                        parts.append(_dynamic_field(payload, i))
+                fh.write(",".join(parts) + "\r\n")
 
+    _iter_t0 = time.time()
     write_input()
-    refreshed = run_dtalite(data_dir, args.exe, args.timeout, log, args.engine)
+    refreshed = run_dtalite(data_dir, args.exe, args.timeout, log,
+                            args.engine, iteration=0)
     link_time = load_link_times(data_dir, refreshed, freeflow, log)
+    resource_profiler.snapshot("ue_iteration", iteration=0,
+                               duration_s=time.time() - _iter_t0)
 
     # Route times depend only on (zone pair, slot), not on the agent:
     # compute once per OD present among switchable agents instead of
@@ -1300,6 +1393,7 @@ def _run(args, data_dir, result_dir, log, t_start):
     iters_done = 0
     converged = gap < args.gap_threshold
     while n <= args.max_iters and not converged:
+        _iter_t0 = time.time()
         aux, _ = shortest_routes()          # Step 2: auxiliary pattern
         alpha = 1.0 / (n + 1)               # Step 3: Halbert 1/(itr+1)
         draw = rng.random(n_switch)
@@ -1307,10 +1401,14 @@ def _run(args, data_dir, result_dir, log, t_start):
         idx = order[move]
         current_route[idx] = aux[idx]
         write_input()
-        refreshed = run_dtalite(data_dir, args.exe, args.timeout, log, args.engine)
+        refreshed = run_dtalite(data_dir, args.exe, args.timeout, log,
+                                args.engine, iteration=n)
         link_time = load_link_times(data_dir, refreshed, freeflow, log)
         gap = relative_gap()                # Step 4: gap on FRESH link times
         iters_done = n
+        resource_profiler.snapshot("ue_iteration", iteration=n,
+                                   duration_s=time.time() - _iter_t0,
+                                   gap=gap)
         log("iter %2d (n=%d, alpha=%.4f): switched %5d agents, gap=%.6f"
             % (n, n, alpha, int(move.sum()), gap))
         if gap < args.gap_threshold:
@@ -1380,6 +1478,8 @@ def _run(args, data_dir, result_dir, log, t_start):
         fh.write("elapsed: %.1f min\n" % ((time.time() - t_start) / 60.0))
         fh.write("---- console log ----\n")
         fh.write("\n".join(log.lines) + "\n")
+    resource_profiler.snapshot("ue_end", duration_s=time.time() - t_start,
+                               iterations=iters_done)
     log("wrote %s" % summary_path)
     if veh_hours is None:
         log("vehicle-hours: n/a (%s)" % veh_note)

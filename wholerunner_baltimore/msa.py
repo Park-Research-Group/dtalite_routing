@@ -20,7 +20,20 @@ except ImportError:
     def dtalite_kwargs():
         return {}
     def dtalite_timeout():
-        return 900
+        # progress.py is staged into every sandbox, so this is a
+        # last resort; keep its budgets anyway rather than capping a
+        # Baltimore call at the Sioux Falls number.
+        _raw = os.environ.get("DTALITE_CALL_TIMEOUT_S")
+        if _raw:
+            try:
+                if float(_raw) > 0:
+                    return float(_raw)
+            except ValueError:
+                pass
+        try:
+            return 7200 if netconfig.is_baltimore() else 900
+        except Exception:
+            return 900
     def check_dtalite_outputs(label, log_path, since=None):
             """Fail loud when DTALite exits 0 but leaves empty outputs.
             DTALite's g_ProgramStop() exits 0 mid-assignment, so a zero exit
@@ -48,11 +61,13 @@ except ImportError:
             except OSError:
                 pass
     def run_dtalite_call(cmd, cwd=None, timeout=None, stdout=None,
-                         stderr=None):
+                         stderr=None, phase="dtalite", iteration=None):
         # Fallback without progress.py: direct child only. On timeout
         # subprocess.run kills the child; grandchildren may linger,
         # but never kill by image name (sibling jobs share the box).
-        return subprocess.run(cmd, cwd=cwd, check=True,
+        return resource_profiler.run_subprocess(
+                              cmd, phase=phase, iteration=iteration,
+                              cwd=cwd, check=True,
                               stdin=subprocess.DEVNULL, timeout=timeout,
                               stdout=stdout, stderr=stderr)
 
@@ -67,6 +82,7 @@ import time
 import netconfig
 
 import engine as _engine_mod
+import resource_profiler
 
 
 
@@ -622,6 +638,7 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
         # The matrix holds every string now; _choice_dict (the full
         # unpickled path lists) is not referenced again in this run.
         del _choice_dict, _od_list, _joined_paths
+        resource_profiler.snapshot("choice_set_loaded", iteration=bigloop, duration_s=time.time() - start_time)
     else:
         mat = loadmat('DTALite_Files/choice set no overlap try.mat', simplify_cells = True)
 
@@ -773,6 +790,7 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
     _normalize_slot_cache = {}
     _normalize_str_cache = {}
     for itr in range(1, _max_itr + 1):
+        _iter_t0 = time.time()
 
         _pbar.set_description(f"Bigloop {bigloop} itr {itr}/18")
 
@@ -1070,12 +1088,12 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
             with open(_call_log, "w") as _lf:
                 _engine_mod.run_pysim(
                     "DTALite_Files", dtalite_timeout(),
-                    "bigloop=%d, itr=%d" % (bigloop, itr), stdout=_lf)
+                    "bigloop=%d, itr=%d" % (bigloop, itr), stdout=_lf, iteration=itr)
         else:
             try:
                 with open(_call_log, "w") as _lf:
                     run_dtalite_call(
-                        [r"DTALite_Files/DTALite.exe"], cwd = 'DTALite_Files',
+                        [r"DTALite_Files/DTALite.exe"], phase="dtalite_iteration", iteration=itr, cwd = 'DTALite_Files',
                         timeout=dtalite_timeout(),
                         stdout=_lf, stderr=subprocess.STDOUT,
                     )
@@ -1087,6 +1105,7 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
         _pbar.update(1)
 
         sanitize_dtalite_outputs()
+        resource_profiler.snapshot("msa_iteration" , iteration=itr, duration_s=time.time() - _iter_t0, bigloop=bigloop)
 
 
 
@@ -1290,7 +1309,7 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
         try:
             with open(_call_log, "w") as _lf:
                 run_dtalite_call(
-                    [r"DTALite_Files/DTALite.exe"], cwd = 'DTALite_Files',
+                    [r"DTALite_Files/DTALite.exe"], phase="dtalite_predict", iteration=None, cwd = 'DTALite_Files',
                     timeout=dtalite_timeout(),
                     stdout=_lf, stderr=subprocess.STDOUT,
                 )
@@ -1432,7 +1451,7 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
         try:
             with open(_call_log, "w") as _lf:
                 run_dtalite_call(
-                    [r"DTALite_Files/DTALite.exe"], cwd = 'DTALite_Files',
+                    [r"DTALite_Files/DTALite.exe"], phase="dtalite_actual", iteration=None, cwd = 'DTALite_Files',
                     timeout=dtalite_timeout(),
                     stdout=_lf, stderr=subprocess.STDOUT,
                 )
@@ -1471,4 +1490,5 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
 
     _pbar.set_description(f"Bigloop {bigloop} done")
     _pbar.update(1)
+    resource_profiler.snapshot("msa_end", iteration=bigloop, duration_s=time.time() - start_time)
     _pbar.close()

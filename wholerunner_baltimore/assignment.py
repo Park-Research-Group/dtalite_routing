@@ -1,5 +1,6 @@
 import numpy as np
 import warnings
+import weakref
 
 import netconfig
 
@@ -15,7 +16,20 @@ except ImportError:
     def _dtalite_kw():
         return {}
     def _dtalite_timeout():
-        return 900
+        # progress.py is staged into every sandbox, so this is a
+        # last resort; keep its budgets anyway rather than capping a
+        # Baltimore call at the Sioux Falls number.
+        _raw = os.environ.get("DTALITE_CALL_TIMEOUT_S")
+        if _raw:
+            try:
+                if float(_raw) > 0:
+                    return float(_raw)
+            except ValueError:
+                pass
+        try:
+            return 7200 if netconfig.is_baltimore() else 900
+        except Exception:
+            return 900
     def check_dtalite_outputs(label, log_path):
             """Fail loud when DTALite exits 0 but leaves empty outputs.
             DTALite's g_ProgramStop() exits 0 mid-assignment, so a zero exit
@@ -56,6 +70,8 @@ from realtimeassignment import comrealtimeassignment, realtimeassignment_fast
 
 import time
 
+import resource_profiler
+
 
 
 def sanitize_dtalite_csv(path):
@@ -82,36 +98,52 @@ def sanitize_dtalite_csv(path):
 
     """
 
-    with open(path, newline="", encoding="utf-8", errors="replace") as f:
+    # Streamed, because output_agent.csv reached 2.6 GB at Baltimore
+    # scale and list(csv.reader(f)) held every row of it as Python
+    # strings, several times the file size, right after a DTALite call
+    # had already pushed the box toward swap.  The rows go to a
+    # temporary file in the same directory and only replace the
+    # original when something actually changed, so a well-formed file
+    # keeps its exact bytes and timestamp, and a failure halfway
+    # through can't leave a truncated output behind.  The row
+    # transformation and the csv.writer settings are the old ones, so a
+    # changed file comes out byte for byte as it did before.
+    import tempfile
+    folder = os.path.dirname(os.path.abspath(path))
+    tmp_path = None
+    try:
+        with open(path, newline="", encoding="utf-8", errors="replace") as f:
+            reader = csv.reader(f)
+            header = next(reader, None)
+            if header is None:
+                return
+            ncols = len(header)
+            changed = False
+            with tempfile.NamedTemporaryFile(
+                    "w", newline="", encoding="utf-8", dir=folder,
+                    prefix=".sanitize-", suffix=".csv",
+                    delete=False) as out:
+                tmp_path = out.name
+                writer = csv.writer(out)
+                for row in _chain_first(header, reader):
+                    while len(row) > ncols and row[-1] == "":
+                        row = row[:-1]
+                        changed = True
+                    writer.writerow(row)
+        if changed:
+            os.replace(tmp_path, path)
+            tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
-        rows = list(csv.reader(f))
 
-    if not rows:
-
-        return
-
-    ncols = len(rows[0])
-
-    changed = False
-
-    fixed = []
-
-    for row in rows:
-
-        while len(row) > ncols and row[-1] == "":
-
-            row = row[:-1]
-
-            changed = True
-
-        fixed.append(row)
-
-    if changed:
-
-        with open(path, "w", newline="", encoding="utf-8") as f:
-
-            csv.writer(f).writerows(fixed)
-
+def _chain_first(first, rest):
+    yield first
+    yield from rest
 
 
 
@@ -156,6 +188,8 @@ def sanitize_dtalite_outputs():
 # (115k path string parses). Cache across assignment() calls.
 _static_route_cache = None
 _static_route_cache_key = None
+_static_route_variants = {}
+_static_route_choiceset = None   # weakref to the cached choice set
 
 # Frozen background traffic (v1.2). Halbert's MATLAB convention
 # (msa_baseline_v3_noKB.m): agent-ID bands classify background traffic.
@@ -205,41 +239,202 @@ def count_agent_bands(agent_ids):
     return n_int, n_ee, n_wu
 
 
+def _route_values(path, link_lookup, link_lengths, max_node):
+    """Route length and link count for one path, in each caller's flavour.
+
+    Returns (length, nc, com_nc, fixed_length).  The three assignment
+    functions grew slightly different copies of this computation, and
+    the differences are worth keeping exactly rather than smoothing
+    over:
+
+    - _assignment_impl and fixedcomassignment leave nc at 0 for a path
+      with fewer than two nodes.  comassignment sets nc = len(nodes) - 1
+      unconditionally, so a path holding no nodes at all (";" or spaces)
+      gets -1 there.
+    - fixedcomassignment only counts a link when both endpoints sit in
+      1..max_node, a leftover from csr_matrix indexing.  Every real node
+      id does, but a link table holding a 0 or negative id would price
+      differently without the guard.
+
+    Duplicate directed links keep the first row in every flavour,
+    because link_lookup is built that way and all three now share it.
+    comassignment used to take idx[0] of a mask over the whole link
+    table, which is the same first row, just found by scanning 297,732
+    links for every link of every route.
+    """
+    nodes = [int(x) for x in str(path).split(';') if x.strip()]
+    if len(nodes) < 2:
+        return 0.0, 0, len(nodes) - 1, 0.0
+    total = 0.0
+    fixed_total = 0.0
+    for n1, n2 in zip(nodes[:-1], nodes[1:]):
+        idx = link_lookup.get((n1, n2), 0)
+        if idx:
+            length = link_lengths[idx - 1, 2]
+            total += length
+            if 0 < n1 <= max_node and 0 < n2 <= max_node:
+                fixed_total += length
+    return total, len(nodes) - 1, len(nodes) - 1, fixed_total
+
+
 def _get_static_route_arrays(choiceset, row_idx, col_idx, link_lengths):
-    """Compute (link_lookup, route_length, nc) once, cache by shape."""
+    """Compute (link_lookup, route_length, nc) once, cache by choice set.
+
+    The comassignment and fixedcomassignment variants come out of the
+    same pass and live in _static_route_variants, so neither function
+    re-parses the choice set when it runs at the end of a bigloop.
+    Identical path strings are parsed once: slot multiplicity means a
+    Baltimore choice set holds far fewer distinct paths than slots, and
+    the strings are shared objects besides.
+    """
     global _static_route_cache, _static_route_cache_key
+    global _static_route_variants, _static_route_choiceset
+    # Identity decides the hit, because shape alone can't tell two
+    # different choice sets apart and comassignment now trusts this
+    # cache too.  The reference is a weak one.  A strong reference kept
+    # the previous bigloop's choice set -- the largest object in the
+    # process -- alive while the next bigloop loaded its own, so a
+    # serial sweep peaked at two choice sets, which is exactly the
+    # memory this package is trying to give back.  A weakref still
+    # can't be fooled by a recycled id the way a bare id() key can:
+    # once the old array is gone the reference reads None, and None
+    # isn't the array in hand, so the cache misses instead of serving
+    # the old network's lengths for a new array that happens to land
+    # at the same address.
     key = (choiceset.shape, len(row_idx))
-    if _static_route_cache is not None and _static_route_cache_key == key:
+    if (_static_route_cache is not None and _static_route_cache_key == key
+            and _static_route_choiceset is not None
+            and _static_route_choiceset() is choiceset):
         return _static_route_cache
-    import numpy as np
+    # Drop the old entry before building the new one, so the two sets
+    # of arrays aren't alive together either.
+    _static_route_cache = None
+    _static_route_cache_key = None
+    _static_route_variants = {}
+    _static_route_choiceset = None
     link_lookup = {}
     for _i, (_u, _v) in enumerate(zip(row_idx, col_idx)):
         _key = (int(_u), int(_v))
         if _key not in link_lookup:
             link_lookup[_key] = _i + 1
+    max_node = int(np.max(link_lengths[:, 0:2])) if len(link_lengths) else 0
     nrows, ncols = choiceset.shape
     route_length = np.zeros((nrows, ncols))
     nc = np.zeros((nrows, ncols))
+    com_nc = np.zeros((nrows, ncols))
+    fixed_length = np.zeros((nrows, ncols))
+    by_path = {}
     for col in range(ncols):
         for i in range(nrows):
             path = choiceset[i, col]
             if path is None or (isinstance(path, np.ndarray) and path.size == 0) or path == "" or str(path).strip() == "[]":
                 continue
-            nodes = [int(x) for x in str(path).split(';') if x.strip()]
-            if len(nodes) < 2:
-                continue
-            total = 0.0
-            for n1, n2 in zip(nodes[:-1], nodes[1:]):
-                idx = link_lookup.get((n1, n2), 0)
-                if idx:
-                    total += link_lengths[idx - 1, 2]
-            route_length[i, col] = total
-            nc[i, col] = len(nodes) - 1
+            values = by_path.get(path) if isinstance(path, str) else None
+            if values is None:
+                values = _route_values(path, link_lookup, link_lengths,
+                                       max_node)
+                if isinstance(path, str):
+                    by_path[path] = values
+            route_length[i, col], nc[i, col] = values[0], values[1]
+            com_nc[i, col], fixed_length[i, col] = values[2], values[3]
     _static_route_cache = (link_lookup, route_length, nc)
+    _static_route_variants = {"com": (route_length, com_nc),
+                              "fixed": (fixed_length, nc)}
+    try:
+        _static_route_choiceset = weakref.ref(choiceset)
+    except TypeError:
+        # NumPy arrays support weak references, so production always
+        # takes the branch above.  Anything that doesn't simply doesn't
+        # get cached across calls, which costs time and not correctness.
+        _static_route_choiceset = lambda: None
     _static_route_cache_key = key
     return _static_route_cache
 
 
+def _static_arrays_for(variant, choiceset, link_lengths):
+    """(route_length, nc) for "com" or "fixed", from the shared cache."""
+    _get_static_route_arrays(choiceset, link_lengths[:, 0].astype(int),
+                             link_lengths[:, 1].astype(int), link_lengths)
+    return _static_route_variants[variant]
+
+
+def _od_to_route_rows(routelocation):
+    """{(origin, destination): [routelocation row, ...]}, rows ascending.
+
+    This is what np.where((routelocation[:, 0] == o) & ...) returned,
+    built once instead of scanning the whole table for every agent.
+    The table holds a row per route slot, so at Baltimore scale that
+    scan ran to hundreds of thousands of rows times a million agents.
+    Keys stay in the table's own dtype, so a lookup matches exactly the
+    agents the mask matched, NaN zone ids included (they match nothing
+    either way).
+    """
+    rows = {}
+    for r in range(routelocation.shape[0]):
+        rows.setdefault((routelocation[r, 0], routelocation[r, 1]),
+                        []).append(r)
+    return rows
+
+
+def _needed_route_minutes(agent, agentOD, routelocation, od_to_rows, dsize,
+                          key_rows, priced_rows, clamp_hi=60):
+    """{(route_row, route_col): {minute, ...}} for the routes agents use.
+
+    The pricing loops used to walk every slot of the choice set at all
+    60 departure minutes, then throw nearly all of it away: the agent
+    loop that follows only ever reads the routes belonging to an agent's
+    own zone pair, at that agent's own departure minute.  This walks the
+    same agent table the agent loop is about to consume and records
+    exactly those combinations.
+
+    Two sets of agents matter, and they aren't the same set.  key_rows
+    are the agents whose route list gets built from the priced table's
+    keys, so every route of theirs needs a key even when nobody reads a
+    price for it (a real-time agent takes the first available route
+    without comparing prices, and comassignment gives every agent that
+    first route before the tournament).  priced_rows are the agents
+    whose tournament actually reads prices, so their minutes are the
+    ones worth computing.
+
+    The minute comes from the same expression the agent loops use,
+    clamp included, which is the part that has to be right at the
+    edges: a departure before the peak hour reads minute 0 and one at
+    or after 1080 reads minute 59 under the 60 clamp, while the
+    comassignment loops clamp at 300 and can ask for a minute past the
+    end of the 60-long arrays.  Those minutes aren't priced here, just
+    as they weren't before, so the agent loop raises the same
+    IndexError on the same agent instead of quietly getting a price.
+    """
+    needed = {}
+    for i in range(dsize):
+        if key_rows is not None and i not in key_rows:
+            continue
+        matches = od_to_rows.get((agentOD[i, 0], agentOD[i, 1]), [])
+        if not matches:
+            continue
+        minutes = None
+        if i in priced_rows:
+            po = int(np.floor(agent[i, 1]) - netconfig.PERIOD_BASE)
+            po = max(1, min(po, clamp_hi)) - 1
+            if 0 <= po < 60:
+                minutes = po
+        for idx in matches:
+            slot = (int(routelocation[idx, 4]), int(routelocation[idx, 3]))
+            entry = needed.setdefault(slot, set())
+            if minutes is not None:
+                entry.add(minutes)
+    return needed
+
+
+def _slots_in_old_order(needed):
+    """Needed slots in the old loops' traversal order, column then row.
+
+    Nothing downstream depends on the order, since each slot's prices
+    come from its own path and the link tables, but keeping it makes the
+    priced dictionaries line up entry for entry with a run of the old
+    code when somebody diffs them.
+    """
+    return sorted(needed, key=lambda slot: (slot[1], slot[0]))
 
 
 def _group_agent_paths(agentpath):
@@ -265,6 +460,9 @@ def assignment(*args, **kwargs):
     _t0 = _time.time()
     _out = _assignment_impl(*args, **kwargs)
     print(f"  [timing] assignment() took {_time.time() - _t0:.1f}s", flush=True)
+    resource_profiler.snapshot(
+        "assignment", iteration=(args[0] if args else kwargs.get("itr")),
+        duration_s=_time.time() - _t0)
     return _out
 
 
@@ -434,10 +632,6 @@ def _assignment_impl(itr, choiceset, user, routelocation, weights, meanstd28, me
     # parallel links); 0/missing = no link.
     # v27: use cached static route arrays (computed once, not per iteration)
     link_lookup, route_length, nc = _get_static_route_arrays(choiceset, row_idx, col_idx, link_lengths)
-    used_od_pairs = np.unique(agentOD, axis = 0)
-    used_columns = np.arange(choiceset.shape[1])
-    nrows = choiceset.shape[0]
-    ncols = choiceset.shape[1]
 
 
 
@@ -453,97 +647,154 @@ def _assignment_impl(itr, choiceset, user, routelocation, weights, meanstd28, me
 
 
 
-    for col in used_columns:
-
-        for i in range(nrows):
-
-
-
-            path = choiceset[i, col]
-
-
-
-            if isinstance(path, np.ndarray):
-
-                if path.size == 0:
-
-                    continue
-
-                path = path.item()
+    # Price only what the agent loop below can read.  This used to walk
+    # every slot of the choice set at all 60 minutes -- used_od_pairs was
+    # computed just above and then ignored -- even though an agent only
+    # ever looks at its own zone pair's routes at its own minute.  Fixed
+    # agents skip the priced table entirely (they take the shortest route
+    # by length and continue), real-time agents need the keys but read no
+    # prices, and members need both.  Background agents are in no group,
+    # so their zone pairs drop out unless a guided agent shares one.
+    _od_to_rows = _od_to_route_rows(routelocation)
+    _needed = _needed_route_minutes(
+        agent, agentOD, routelocation, _od_to_rows, dsize,
+        (member_set | realtime_user_set) - fix_user_set,
+        member_set - fix_user_set)
+    for i, col in _slots_in_old_order(_needed):
 
 
 
-            if path is None or path == "":
+        path = choiceset[i, col]
+
+
+
+        if isinstance(path, np.ndarray):
+
+            if path.size == 0:
 
                 continue
 
-
-
-            # Observed travel-time branch (MATLAB assignment.m lines 117-170).
-
-            # For itr > 1, use the observed mean/max travel times from the
-
-            # previous DTALite run (output_agent.csv) for agents that used
-
-            # this route at this departure minute; otherwise compute from
-
-            # the link tables. (Mirrors fixedcomassignment()/comassignment().)
-
-            m = 1
-
-            agentn = []
+            path = path.item()
 
 
 
-            if itr == 1:
+        if path is None or path == "":
 
-                m = 2
+            continue
+
+
+
+        # Observed travel-time branch (MATLAB assignment.m lines 117-170).
+
+        # For itr > 1, use the observed mean/max travel times from the
+
+        # previous DTALite run (output_agent.csv) for agents that used
+
+        # this route at this departure minute; otherwise compute from
+
+        # the link tables. (Mirrors fixedcomassignment()/comassignment().)
+
+        m = 1
+
+        agentn = []
+
+
+
+        if itr == 1:
+
+            m = 2
+
+        else:
+
+            findagent = _agentpath_index.get(path, [])
+
+
+
+            for idx in findagent:
+
+                agentn.append([
+
+                    agent[idx, 0],
+
+                    agent[idx, 1],
+
+                    agent[idx, 2]
+
+                ])
+
+
+
+                m += 1
+
+
+
+            agentn = np.array(agentn)
+
+
+
+        tt[(i, col)] = np.zeros(60)
+
+        pltt[(i, col)] = np.zeros(60)
+
+        fuelcost[(i, col)] = np.zeros(60)
+
+
+
+        for k in sorted(_needed[(i, col)]):
+
+            dep_time = k + netconfig.TIME_START  # MATLAB: (k+359) with k = 1..60
+
+
+
+            if m == 1:
+
+                # No agent used this route: compute from link tables.
+
+                tt_val, fc_val = traveltimecal_fastv2(
+
+                    dep_time,
+
+                    TDlink,
+
+                    path,
+
+                    link_lengths,
+
+                    gas,
+
+                    itr,
+
+                    0
+
+                )
+
+
+
+                tt[(i, col)][k] = tt_val
+
+                pltt[(i, col)][k] = tt_val
+
+                fuelcost[(i, col)][k] = fc_val
 
             else:
 
-                findagent = _agentpath_index.get(path, [])
+                if itr == 1:
+
+                    ttloc = []
+
+                else:
+
+                    ttloc = np.where(
+
+                        np.floor(agentn[:, 1]) == dep_time
+
+                    )[0]
 
 
 
-                for idx in findagent:
+                if len(ttloc) == 0:
 
-                    agentn.append([
-
-                        agent[idx, 0],
-
-                        agent[idx, 1],
-
-                        agent[idx, 2]
-
-                    ])
-
-
-
-                    m += 1
-
-
-
-                agentn = np.array(agentn)
-
-
-
-            tt[(i, col)] = np.zeros(60)
-
-            pltt[(i, col)] = np.zeros(60)
-
-            fuelcost[(i, col)] = np.zeros(60)
-
-
-
-            for k in range(60):
-
-                dep_time = k + netconfig.TIME_START  # MATLAB: (k+359) with k = 1..60
-
-
-
-                if m == 1:
-
-                    # No agent used this route: compute from link tables.
+                    # No agent on this route at this minute: compute.
 
                     tt_val, fc_val = traveltimecal_fastv2(
 
@@ -573,87 +824,41 @@ def _assignment_impl(itr, choiceset, user, routelocation, weights, meanstd28, me
 
                 else:
 
-                    if itr == 1:
+                    # Observed times: mean -> tt, max -> pltt.
 
-                        ttloc = []
+                    # Fuel is still computed from the link tables.
 
-                    else:
-
-                        ttloc = np.where(
-
-                            np.floor(agentn[:, 1]) == dep_time
-
-                        )[0]
+                    a = agentn[ttloc, 2]
 
 
 
-                    if len(ttloc) == 0:
+                    tt[(i, col)][k] = np.mean(a)
 
-                        # No agent on this route at this minute: compute.
-
-                        tt_val, fc_val = traveltimecal_fastv2(
-
-                            dep_time,
-
-                            TDlink,
-
-                            path,
-
-                            link_lengths,
-
-                            gas,
-
-                            itr,
-
-                            0
-
-                        )
+                    pltt[(i, col)][k] = np.max(a)
 
 
 
-                        tt[(i, col)][k] = tt_val
+                    _, fc_val = traveltimecal_fastv2(
 
-                        pltt[(i, col)][k] = tt_val
+                        dep_time,
 
-                        fuelcost[(i, col)][k] = fc_val
+                        TDlink,
 
-                    else:
+                        path,
 
-                        # Observed times: mean -> tt, max -> pltt.
+                        link_lengths,
 
-                        # Fuel is still computed from the link tables.
+                        gas,
 
-                        a = agentn[ttloc, 2]
+                        itr,
 
+                        0
 
-
-                        tt[(i, col)][k] = np.mean(a)
-
-                        pltt[(i, col)][k] = np.max(a)
+                    )
 
 
 
-                        _, fc_val = traveltimecal_fastv2(
-
-                            dep_time,
-
-                            TDlink,
-
-                            path,
-
-                            link_lengths,
-
-                            gas,
-
-                            itr,
-
-                            0
-
-                        )
-
-
-
-                        fuelcost[(i, col)][k] = fc_val
+                    fuelcost[(i, col)][k] = fc_val
 
 
 
@@ -661,12 +866,7 @@ def _assignment_impl(itr, choiceset, user, routelocation, weights, meanstd28, me
 
     nchoice = np.zeros(dsize, dtype = int)
 
-    # OD -> routelocation row indices dict. O(1) per agent vs O(n_od)
-    # np.where scan. Critical for large agent counts (276k).
-    _od_to_rows = {}
-    for _r in range(routelocation.shape[0]):
-        _key = (routelocation[_r, 0], routelocation[_r, 1])
-        _od_to_rows.setdefault(_key, []).append(_r)
+    # _od_to_rows was built above, before pricing.
 
     for i in range(dsize):
 
@@ -1252,93 +1452,14 @@ def fixedcomassignment(
 
 
 
-    max_node = int(np.max(length_data[:,0:2]))
-
-
-
-    row_idx = length_data[:, 0].astype(int)
-
-    col_idx = length_data[:,1].astype(int)
-
-    # Dict: (from_node, to_node) -> 1-based row index into length_data.
-    # O(1) per lookup vs csr_matrix scalar indexing overhead.
-    # Keeps first occurrence for duplicate (from,to) pairs (Baltimore
-    # parallel links); 0/missing = no link.
-    link_lookup = {}
-    for _i, (_u, _v) in enumerate(zip(row_idx, col_idx)):
-        _key = (int(_u), int(_v))
-        if _key not in link_lookup:
-            link_lookup[_key] = _i + 1
-
-
-
-    num_routes = len(choiceset)
-
-    num_columns = len(choiceset[0])
-
-
-
-    len_mat = np.zeros((num_routes, num_columns))
-
-    nc = np.zeros((num_routes, num_columns))
-
-
-
-    for h in range(num_columns):
-
-
-
-        for i in range(num_routes):
-
-
-
-            path = choiceset[i, h]
-
-
-
-            if (
-
-                path is None
-
-                or (isinstance(path, np.ndarray) and path.size == 0)
-
-                or path == ""
-
-            ):
-
-                continue
-
-
-
-            nodes = [int(x) for x in path.split(';') if x.strip()]
-
-
-
-            if len(nodes) < 2:
-
-                continue
-
-
-
-            for n1, n2 in zip(nodes[:-1], nodes[1:]):
-
-                if (0 < n1 <= max_node and 0 < n2 <= max_node):
-
-                    link_idx = link_lookup.get((n1, n2), 0)
-
-
-
-                    if link_idx > 0:
-
-                        len_mat[i, h] += length_data[link_idx-1,2]
-
-
-
-            nc[i, h] = len(nodes) - 1
-
-
-
-    # ============================================================
+    # The same cached pass _assignment_impl already paid for, in this
+    # function's flavour: the 1..max_node endpoint guard stays, and so
+    # does the first row for a duplicated directed link.  A "[]" cell is
+    # the one input that behaves differently, since the old copy here
+    # forgot to skip it and died inside int("[]"); no choice set the
+    # pipeline builds holds one, and skipping it matches every other
+    # reader of the same matrix.
+    len_mat, nc = _static_arrays_for("fixed", choiceset, length_data)
 
     # Travel time, planning time, fuel cost
 
@@ -1354,33 +1475,118 @@ def fixedcomassignment(
 
 
 
-    for h in range(num_columns):
+    # Only fixed-route agents read anything below, and each of them
+    # reads one minute of its own zone pair's routes.
+    _od_to_rows = _od_to_route_rows(routelocation)
+    _fix_rows = set(int(x) for x in fix_user)
+    _needed = _needed_route_minutes(agent, agentOD, routelocation,
+                                    _od_to_rows, dsize, _fix_rows,
+                                    _fix_rows, clamp_hi=300)
+    for i, h in _slots_in_old_order(_needed):
 
 
 
-        for i in range(num_routes):
+
+
+        path = choiceset[i, h]
 
 
 
-            path = choiceset[i, h]
+        if path is None or (isinstance(path, np.ndarray) and path.size == 0) or path == "" or str(path).strip() == "[]":
+
+            continue
+
+        m = 1
+
+        agentn = []
 
 
 
-            if path is None or (isinstance(path, np.ndarray) and path.size == 0) or path == "" or str(path).strip() == "[]":
-
-                continue
-
-            m = 1
-
-            agentn = []
+        if itr == 1:
 
 
 
-            if itr == 1:
+            m = 2
 
 
 
-                m = 2
+        else:
+
+
+
+            findagent = _agentpath_index.get(path, [])
+
+
+
+            for idx in findagent:
+
+
+
+                agentn.append([
+
+                    agent[idx, 0],
+
+                    agent[idx, 1],
+
+                    agent[idx, 2]
+
+                ])
+
+
+
+                m += 1
+
+
+
+            agentn = np.array(agentn)
+
+
+
+        tt[(i, h)] = np.zeros(60)
+
+        pltt[(i, h)] = np.zeros(60)
+
+        fuelcost[(i, h)] = np.zeros(60)
+
+
+
+        for k in sorted(_needed[(i, h)]):
+
+
+
+            dep_time = k + netconfig.TIME_START  # MATLAB: (k+359) with k=1..60
+
+
+
+            if m == 1:
+
+
+
+                tt_val, fc_val = traveltimecal_fastv2(
+
+                    dep_time,
+
+                    TDlink,
+
+                    path,
+
+                    length_data,
+
+                    gas,
+
+                    itr,
+
+                    0
+
+                )
+
+
+
+                tt[(i, h)][k] = tt_val
+
+                pltt[(i, h)][k] = tt_val
+
+                fuelcost[(i, h)][k] = fc_val
 
 
 
@@ -1388,51 +1594,25 @@ def fixedcomassignment(
 
 
 
-                findagent = _agentpath_index.get(path, [])
+                if itr == 1:
+
+                    ttloc = []
 
 
 
-                for idx in findagent:
+                else:
 
 
 
-                    agentn.append([
+                    ttloc = np.where(
 
-                        agent[idx, 0],
+                        np.floor(agentn[:, 1]) == dep_time
 
-                        agent[idx, 1],
-
-                        agent[idx, 2]
-
-                    ])
+                    )[0]
 
 
 
-                    m += 1
-
-
-
-                agentn = np.array(agentn)
-
-
-
-            tt[(i, h)] = np.zeros(60)
-
-            pltt[(i, h)] = np.zeros(60)
-
-            fuelcost[(i, h)] = np.zeros(60)
-
-
-
-            for k in range(60):
-
-
-
-                dep_time = k + netconfig.TIME_START  # MATLAB: (k+359) with k=1..60
-
-
-
-                if m == 1:
+                if len(ttloc) == 0:
 
 
 
@@ -1468,95 +1648,41 @@ def fixedcomassignment(
 
 
 
-                    if itr == 1:
-
-                        ttloc = []
+                    a = agentn[ttloc, 2]
 
 
 
-                    else:
+                    tt[(i, h)][k] = np.mean(a)
+
+                    pltt[(i, h)][k] = np.max(a)
 
 
 
-                        ttloc = np.where(
+                    _, fc_val = traveltimecal_fastv2(
 
-                            np.floor(agentn[:, 1]) == dep_time
+                        dep_time,
 
-                        )[0]
+                        TDlink,
 
+                        path,
 
+                        length_data,
 
-                    if len(ttloc) == 0:
+                        gas,
 
+                        itr,
 
+                        0
 
-                        tt_val, fc_val = traveltimecal_fastv2(
-
-                            dep_time,
-
-                            TDlink,
-
-                            path,
-
-                            length_data,
-
-                            gas,
-
-                            itr,
-
-                            0
-
-                        )
+                    )
 
 
 
-                        tt[(i, h)][k] = tt_val
-
-                        pltt[(i, h)][k] = tt_val
-
-                        fuelcost[(i, h)][k] = fc_val
+                    fuelcost[(i, h)][k] = fc_val
 
 
 
-                    else:
-
-
-
-                        a = agentn[ttloc, 2]
-
-
-
-                        tt[(i, h)][k] = np.mean(a)
-
-                        pltt[(i, h)][k] = np.max(a)
-
-
-
-                        _, fc_val = traveltimecal_fastv2(
-
-                            dep_time,
-
-                            TDlink,
-
-                            path,
-
-                            length_data,
-
-                            gas,
-
-                            itr,
-
-                            0
-
-                        )
-
-
-
-                        fuelcost[(i, h)][k] = fc_val
-
-
-
-    # ============================================================
+# ============================================================
 
     # Route choice assignment
 
@@ -1576,13 +1702,7 @@ def fixedcomassignment(
 
 
 
-            ff = np.where(
-
-                (routelocation[:, 0] == agentOD[i, 0]) &
-
-                (routelocation[:, 1] == agentOD[i, 1])
-
-            )[0]
+            ff = _od_to_rows.get((agentOD[i, 0], agentOD[i, 1]), [])
 
 
 
@@ -2025,73 +2145,13 @@ def comassignment(
 
 
 
-    n_routes, n_ods = choiceset.shape
-
-
-
-    route_len = np.zeros((n_routes, n_ods))
-
-    nc = np.zeros((n_routes, n_ods))
-
-
-
-    for h in range(n_ods):
-
-        for i in range(n_routes):
-
-
-
-            path = choiceset[i, h]
-
-
-
-            if path is None or (isinstance(path, np.ndarray) and path.size == 0) or path == "" or str(path).strip() == "[]":
-
-                continue
-
-
-
-            nodes = [
-
-                int(x)
-
-                for x in path.split(";")
-
-                if x.strip() != ""
-
-            ]
-
-
-
-            for j in range(len(nodes) - 1):
-
-                mask = (
-
-                    (length_data[:, 0] == nodes[j])
-
-                    &
-
-                    (length_data[:, 1] == nodes[j + 1])
-
-                )
-
-
-
-                idx = np.where(mask)[0]
-
-
-
-                if len(idx) > 0:
-
-                    route_len[i, h] += length_data[idx[0], 2]
-
-
-
-            nc[i, h] = len(nodes) - 1
-
-
-
-    # ------------------------------------------------------------------
+    # Shared cached arrays.  The loop that stood here built a NumPy mask
+    # over the whole link table for every link of every route, which at
+    # Baltimore scale is hundreds of thousands of routes times tens of
+    # links times 297,732 links, and it would not have finished in any
+    # useful sense.  _route_values keeps this function's own nc
+    # convention and the same first row for a duplicated directed link.
+    route_len, nc = _static_arrays_for("com", choiceset, length_data)
 
     # Travel times
 
@@ -2105,87 +2165,142 @@ def comassignment(
 
 
 
-    for h in range(n_ods):
-
-        for i in range(n_routes):
-
-
-
-            path = choiceset[i, h]
-
-
-
-            if path is None or (isinstance(path, np.ndarray) and path.size == 0) or path == "" or str(path).strip() == "[]":
-
-                continue
+    # Every agent gets its first available route from these keys, so
+    # every agent's zone pair keeps a key; only member agents run a
+    # tournament, so only their departure minutes get priced.
+    _od_to_rows = _od_to_route_rows(routelocation)
+    _needed = _needed_route_minutes(agent, agentOD, routelocation,
+                                    _od_to_rows, dsize, None, member_set,
+                                    clamp_hi=300)
+    for i, h in _slots_in_old_order(_needed):
 
 
 
-            m = 1
-
-            agentn = np.empty((0, 3))
+        path = choiceset[i, h]
 
 
 
-            if itr == 1:
+        if path is None or (isinstance(path, np.ndarray) and path.size == 0) or path == "" or str(path).strip() == "[]":
 
-                m = 2
+            continue
+
+
+
+        m = 1
+
+        agentn = np.empty((0, 3))
+
+
+
+        if itr == 1:
+
+            m = 2
+
+
+
+        else:
+
+            matches = _agentpath_index.get(path, [])
+
+
+
+            rows = []
+
+
+
+            for idx in matches:
+
+                rows.append(
+
+                    [
+
+                        agent[idx, 0],
+
+                        agent[idx, 1],
+
+                        agent[idx, 2],
+
+                    ]
+
+                )
+
+
+
+            if len(rows) > 0:
+
+                agentn = np.array(rows)
+
+                m = len(rows) + 1
+
+
+
+        tt[(i, h)] = np.zeros(60)
+
+        pltt[(i, h)] = np.zeros(60)
+
+        fuelcost[(i, h)] = np.zeros(60)
+
+
+
+        for k in sorted(_needed[(i, h)]):
+
+
+
+            current_time = k + netconfig.TIME_START
+
+
+
+            if m == 1:
+
+
+
+                travel_time, fuel = traveltimecal_fastv2(
+
+                    current_time,
+
+                    TDlink,
+
+                    path,
+
+                    length_data,
+
+                    gas,
+
+                    itr,
+
+                    0,
+
+                )
+
+
+
+                tt[(i, h)][k] = travel_time
+
+                pltt[(i, h)][k] = travel_time
+
+                fuelcost[(i, h)][k] = fuel
 
 
 
             else:
 
-                matches = _agentpath_index.get(path, [])
+
+
+                if itr == 1:
+
+                    ttloc = []
+
+                else:
+
+                    ttloc = np.where(
+
+                        np.floor(agentn[:, 1]) == current_time
+
+                    )[0]
 
 
 
-                rows = []
-
-
-
-                for idx in matches:
-
-                    rows.append(
-
-                        [
-
-                            agent[idx, 0],
-
-                            agent[idx, 1],
-
-                            agent[idx, 2],
-
-                        ]
-
-                    )
-
-
-
-                if len(rows) > 0:
-
-                    agentn = np.array(rows)
-
-                    m = len(rows) + 1
-
-
-
-            tt[(i, h)] = np.zeros(60)
-
-            pltt[(i, h)] = np.zeros(60)
-
-            fuelcost[(i, h)] = np.zeros(60)
-
-
-
-            for k in range(60):
-
-
-
-                current_time = k + netconfig.TIME_START
-
-
-
-                if m == 1:
+                if len(ttloc) == 0:
 
 
 
@@ -2221,91 +2336,41 @@ def comassignment(
 
 
 
-                    if itr == 1:
-
-                        ttloc = []
-
-                    else:
-
-                        ttloc = np.where(
-
-                            np.floor(agentn[:, 1]) == current_time
-
-                        )[0]
+                    observed_tt = agentn[ttloc, 2]
 
 
 
-                    if len(ttloc) == 0:
+                    tt[(i, h)][k] = np.mean(observed_tt)
+
+                    pltt[(i, h)][k] = np.max(observed_tt)
 
 
 
-                        travel_time, fuel = traveltimecal_fastv2(
+                    _, fuel = traveltimecal_fastv2(
 
-                            current_time,
+                        current_time,
 
-                            TDlink,
+                        TDlink,
 
-                            path,
+                        path,
 
-                            length_data,
+                        length_data,
 
-                            gas,
+                        gas,
 
-                            itr,
+                        itr,
 
-                            0,
+                        0,
 
-                        )
-
-
-
-                        tt[(i, h)][k] = travel_time
-
-                        pltt[(i, h)][k] = travel_time
-
-                        fuelcost[(i, h)][k] = fuel
+                    )
 
 
 
-                    else:
+                    fuelcost[(i, h)][k] = fuel
 
 
 
-                        observed_tt = agentn[ttloc, 2]
-
-
-
-                        tt[(i, h)][k] = np.mean(observed_tt)
-
-                        pltt[(i, h)][k] = np.max(observed_tt)
-
-
-
-                        _, fuel = traveltimecal_fastv2(
-
-                            current_time,
-
-                            TDlink,
-
-                            path,
-
-                            length_data,
-
-                            gas,
-
-                            itr,
-
-                            0,
-
-                        )
-
-
-
-                        fuelcost[(i, h)][k] = fuel
-
-
-
-    # ------------------------------------------------------------------
+# ------------------------------------------------------------------
 
     # Initial route assignment
 
@@ -2321,15 +2386,7 @@ def comassignment(
 
 
 
-        ff = np.where(
-
-            (routelocation[:, 0] == agentOD[i, 0])
-
-            &
-
-            (routelocation[:, 1] == agentOD[i, 1])
-
-        )[0]
+        ff = _od_to_rows.get((agentOD[i, 0], agentOD[i, 1]), [])
 
 
 
@@ -2767,8 +2824,10 @@ def comassignment(
         else:
             try:
                 with open(_phase_log, "w") as _lf:
-                    subprocess.run(
-                        [r"DTALite_Files/DTALite.exe"], cwd = 'DTALite_Files', check = True,
+                    resource_profiler.run_subprocess(
+                        [r"DTALite_Files/DTALite.exe"],
+                        phase="dtalite_comassignment", iteration=subitr,
+                        cwd = 'DTALite_Files', check = True,
                         stdin=subprocess.DEVNULL, timeout=_dtalite_timeout(),
                         stdout=_lf, stderr=subprocess.STDOUT,
                     )

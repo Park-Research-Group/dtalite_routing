@@ -127,6 +127,9 @@ import warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import resource_profiler
 
 # Default seed list (the established 10-seed set). --seeds overrides this.
 DEFAULT_SEEDS = [42, 423, 454, 162, 904, 916, 91, 962, 201, 624]
@@ -191,7 +194,11 @@ UE_SWEEP_SCRIPTS = ["runner_parallel_ue.py", "parallel_msa_ue.py",
 # above (setup_sandbox copies them for all jobs, so the engine is
 # available wherever a script runs -- including inside RunX/ workers,
 # which resolve run_pysim.py and pysim/ from engine.py's own directory).
-ENGINE_FILES = ["engine.py", "run_pysim.py"]
+# resource_profiler.py rides along here rather than in each job's script
+# list: engine.py imports it, and ENGINE_FILES is the one list staged
+# into every sandbox, realtime and UE jobs included.  The RunX/ workers
+# import from the sandbox root, so they find it there too.
+ENGINE_FILES = ["engine.py", "run_pysim.py", "resource_profiler.py"]
 ENGINE_DIRS = ["pysim"]
 
 # Method labels used in summary.csv and in result directory names.
@@ -718,6 +725,9 @@ def generate_level(data_dir, dist_dir, seed, level, n_internal, n_ee,
     # through as choice_dir; default keeps the flat layout.
     choice_dir = choice_dir or data_dir
     total = n_internal + n_ee + n_warmup
+    _generation_t0 = time.time()
+    resource_profiler.snapshot("generation_before", iteration=level,
+                               agents_requested=total)
     if warmup_enroute_only:
         # Say "requested" out loud: the filter drops part of the
         # warmup group after generating it, so the total below is
@@ -837,6 +847,9 @@ def generate_level(data_dir, dist_dir, seed, level, n_internal, n_ee,
             "(seed %d); expected exactly %d"
             % (n_w, level, seed, total))
     log("generated %d agents (seed %d, level %d)" % (n_out, seed, level))
+    resource_profiler.snapshot("generation", iteration=level,
+                               duration_s=time.time() - _generation_t0,
+                               agents_written=n_out)
     return out_csv, out_weights_csv, stats
 
 
@@ -918,7 +931,8 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
     with the generated weights, so the weights match the generated
     agents. `dta_settings_overrides` is an optional
     {key: value} dict patched into the sandbox copy's DTALite_Files/
-    DTASettings.txt (Baltimore: emissions ON, demand scaling for
+    DTASettings.txt (Baltimore: emissions off unless --emissions,
+    demand scaling for
     above-pool levels). Raises on any error."""
     sandbox = os.path.join(temp_root, name)
     if os.path.isdir(sandbox):
@@ -1032,11 +1046,14 @@ def _level_needs_960_window(info):
     return warmup_written > 0 or (n_ee > 0 and warmup_requested > 0)
 
 
-def baltimore_settings_overrides(network, scale_factor=1.0, warmup=False):
+def baltimore_settings_overrides(network, scale_factor=1.0, warmup=False,
+                                  emissions=False):
     """DTASettings.txt patches for one sandbox ({key: value}).
 
-    Baltimore: emissions ON (the converter writes output_emission_data=0
-    into baltimore_files/DTASettings.txt) and, for above-pool Test 3
+    Baltimore: emissions OFF unless --emissions asked for them (the
+    converter writes output_emission_data=0 into
+    baltimore_files/DTASettings.txt, and the override now keeps it that
+    way by default) and, for above-pool Test 3
     levels, the demand scaling factor. When the level can hold
     departures before 1020 (warmup=True, decided by
     _level_needs_960_window -- warmup in the file, or EE drawn over
@@ -1051,12 +1068,24 @@ def baltimore_settings_overrides(network, scale_factor=1.0, warmup=False):
     the peak hour too. The reaction window
     (netconfig TIME_START=1020, 60 periods) is unchanged -- it still
     covers the 1020-1079 peak hour -- and the GEH hour columns are
-    clock hours, so the widening does not shift them. Sioux Falls: no
+    clock hours, so the widening does not shift them.
+
+    Turning emissions off is safe for movement because DTALite computes
+    them after loading, not during it: pysim/emissions_full.py ports the
+    executable's g_CalculateEmissionMOE / DTALink::ComputeVSP from
+    EmissionsOutput.cpp, and it works from finished vehicle-link
+    trajectories, while engine.py records the same finding from the
+    other side (the exe's VSP post-pass).  Nothing in route choice reads
+    an emission column either; only the summary sums at the end do, and
+    those already report a present-but-zero column as 0.0.  Eli decided
+    on 2026-12-17 that emissions are secondary for now, so Baltimore
+    skips the post-pass on every call and --emissions brings the old
+    behaviour back exactly, intermediate calls included.  Sioux Falls: no
     overrides (its settings already have emissions on, and its levels
     never exceed the 200k pool). Returns {} when nothing is overridden."""
     if network != "baltimore":
         return {}
-    overrides = {"output_emission_data": 1}
+    overrides = {"output_emission_data": 1 if emissions else 0}
     if scale_factor != 1.0:
         overrides["demand_capcaity_scaling_factor"] = "%.4f" % scale_factor
     if warmup:
@@ -1073,11 +1102,28 @@ def scripts_for(scripts):
 # ----------------------------------------------------------------------
 # Per-job command lines
 # ----------------------------------------------------------------------
+def _inner_worker_args(network):
+    """One inner MSA worker for Baltimore, auto for Sioux Falls.
+
+    --max-workers 1 only ever limited the jobs this runner runs side by
+    side.  Inside a sweep job, runner_parallel.py and
+    runner_parallel_ue.py were left to pick min(schedule, cpu_count)
+    workers of their own, so a Baltimore MPR sweep put as many
+    full-demand bigloops in memory at once as the box has cores, each
+    with its own choice set and its own DTALite child.  That, more than
+    any single allocation, is what sends the lab box into swap.  The
+    bigloops are independent sandboxes with their own seeds, so running
+    them one after another changes the order they finish in and nothing
+    about what they compute.
+    """
+    return ["--workers", "1"] if network == "baltimore" else []
+
+
 def proposed_commands(sandbox, seed, network="siouxfalls", engine="pysim"):
     """Proposed system: v9 pipeline, bigloop 10 only (100% MPR)."""
     cmd = [PY, os.path.join(sandbox, "runner_parallel.py"),
            "--seed", str(seed), "--network", network, "--engine", engine,
-           "--bigloops", "10"]
+           "--bigloops", "10"] + _inner_worker_args(network)
     return [(cmd, "v9 pipeline (runner_parallel.py --bigloops 10)")]
 
 
@@ -1142,7 +1188,7 @@ def sweep_commands(sub, sandbox, seed, bigloops=None, mpr_points=None,
     if sub == "P":
         cmd = [PY, os.path.join(sandbox, "runner_parallel.py"),
                "--seed", str(seed), "--network", network,
-               "--engine", engine]
+               "--engine", engine] + _inner_worker_args(network)
         if mpr_points is not None:
             cmd += ["--mpr-points", ",".join(str(p) for p in mpr_points)]
             desc = ("v9 pipeline (runner_parallel.py --mpr-points %s, "
@@ -1159,7 +1205,7 @@ def sweep_commands(sub, sandbox, seed, bigloops=None, mpr_points=None,
         cmd = [PY, os.path.join(sandbox, "runner_parallel_ue.py"),
                "--ue-routes", ue_routes_path,
                "--seed", str(seed), "--network", network,
-               "--engine", engine]
+               "--engine", engine] + _inner_worker_args(network)
         if mpr_points is not None:
             cmd += ["--mpr-points", ",".join(str(p) for p in mpr_points)]
             desc = ("UE-guidance MPR sweep (runner_parallel_ue.py "
@@ -1211,12 +1257,76 @@ def _env_timeout_s(name, default_h):
     return default_h * 3600
 
 
-# Absolute caps. Defaults: 18 h (Sioux Falls). Baltimore main() raises
-# both to 14 days unless --abs-timeout-h/--phase-timeout-h or the env
-# vars below say otherwise: a 1.77M-agent UE job legitimately runs
-# for days, and an 18 h kill collects nothing.
+# Absolute caps. Defaults: 18 h (Sioux Falls). Baltimore used to get a
+# flat 14 days for both, which stopped being safe once its bigloops
+# went serial: an eleven-bigloop sweep at roughly a day a bigloop can
+# pass 14 days while perfectly healthy, and the phase deadline covers
+# every job in the run besides. The Baltimore defaults now scale with
+# the work actually asked for (see _job_abs_timeout_s and
+# _phase_timeout_s), and --abs-timeout-h/--phase-timeout-h or the env
+# vars below still override them outright.
 _RUN_ABS_S = _env_timeout_s("WHOLERUNNER_ABS_TIMEOUT_H", 18)
 _PHASE_A_TIMEOUT_S = _env_timeout_s("WHOLERUNNER_PHASE_TIMEOUT_H", 18)
+# Whether the caps above came from the user (flag or env) rather than a
+# network default. Only a default gets scaled.
+_ABS_TIMEOUT_EXPLICIT = False
+_PHASE_TIMEOUT_EXPLICIT = False
+
+
+def _bigloop_budget_s():
+    """parallel_msa's Baltimore per-bigloop budget, override included.
+
+    Kept in step by hand rather than imported, because importing
+    parallel_msa here would drag the whole MSA stack into the runner.
+    """
+    raw = os.environ.get("DTALITE_BIGLOOP_TIMEOUT_S")
+    if raw:
+        try:
+            if float(raw) > 0:
+                return float(raw)
+        except ValueError:
+            pass
+    return 48 * 3600.0
+
+
+def _job_abs_timeout_s(job, network):
+    """Absolute cap for one command of one job.
+
+    Sioux Falls and any explicit user cap pass straight through. A
+    Baltimore sweep gets its bigloops' full budgets twice over --
+    every bigloop can time out once and still be retried, and a cap
+    that doesn't allow the retry just turns the retry into a slower
+    way to fail -- plus two days for staging, generation and
+    collection. A scenario job (UE or real-time, then the reaction)
+    gets a week: twenty DTALite calls at their 2 h ceiling is under
+    two days, so a week only fires on a Python-side hang, which is
+    the one thing the per-call timeout can't see. These are backstops
+    behind the per-call and per-bigloop guards, not the guards
+    themselves, and they can't change what a job that finishes
+    computes.
+    """
+    if network != "baltimore" or _ABS_TIMEOUT_EXPLICIT:
+        return _RUN_ABS_S
+    n_bigloops = len(job.get("bigloops") or [])
+    if not n_bigloops and job.get("kind") == "v9":
+        n_bigloops = 1     # the Proposed job runs bigloop 10 on its own
+    if n_bigloops:
+        return 2 * n_bigloops * _bigloop_budget_s() + 2 * 24 * 3600.0
+    return 7 * 24 * 3600.0
+
+
+def _phase_timeout_s(jobs, network):
+    """Phase A deadline covering every job in the run.
+
+    Baltimore runs its jobs one at a time by default, so the honest
+    worst case is the sum of the job caps, plus a day. Anything
+    tighter is a guess about how fast the battery should go, enforced
+    by killing it.
+    """
+    if network != "baltimore" or _PHASE_TIMEOUT_EXPLICIT:
+        return _PHASE_A_TIMEOUT_S
+    return (sum(_job_abs_timeout_s(job, network) for job in jobs.values())
+            + 24 * 3600.0)
 
 
 def _kill_proc_tree(proc):
@@ -1241,7 +1351,7 @@ def _kill_proc_tree(proc):
 
 
 def _poll_process(label, key, cmd_idx, proc, log_path, parse_line,
-                  tracker=None):
+                  tracker=None, abs_timeout_s=None):
     """Poll log_path for new output lines and proc for exit.
 
     Returns (returncode, killed, kill_reason). `killed` is True when the
@@ -1268,7 +1378,9 @@ def _poll_process(label, key, cmd_idx, proc, log_path, parse_line,
         return None
 
     last_frac = _get_frac()
-    abs_deadline = last_out + _RUN_ABS_S
+    if abs_timeout_s is None:
+        abs_timeout_s = _RUN_ABS_S
+    abs_deadline = last_out + abs_timeout_s
     killed = False
     kill_why = ""
     rc = None
@@ -1322,7 +1434,7 @@ def _poll_process(label, key, cmd_idx, proc, log_path, parse_line,
                 break
             if now > abs_deadline:
                 kill_why = ("exceeded absolute timeout %s; killed process"
-                            % fmt_min(_RUN_ABS_S))
+                            % fmt_min(abs_timeout_s))
                 log("ERROR: %s: %s" % (label, kill_why))
                 _kill_proc_tree(proc)
                 killed = True
@@ -1335,7 +1447,8 @@ def _poll_process(label, key, cmd_idx, proc, log_path, parse_line,
     return rc, killed, kill_why
 
 
-def _run_commands(label, sandbox, cmds, tracker, key, parse_line):
+def _run_commands(label, sandbox, cmds, tracker, key, parse_line, env=None,
+                  abs_timeout_s=None):
     """Run cmds sequentially in sandbox; new run.log lines are passed to
     parse_line(cmd_idx, line). Returns (ok, elapsed).
 
@@ -1367,7 +1480,7 @@ def _run_commands(label, sandbox, cmds, tracker, key, parse_line):
                 logfh.flush()
                 try:
                     proc = subprocess.Popen(
-                        cmd, cwd=sandbox,
+                        cmd, cwd=sandbox, env=env,
                         stdout=logfh, stderr=subprocess.STDOUT)
                 except OSError as e:
                     if tracker:
@@ -1378,7 +1491,7 @@ def _run_commands(label, sandbox, cmds, tracker, key, parse_line):
             # Poll the file for progress and the process for exit.
             rc, killed, kill_why = _poll_process(
                 label, key, cmd_idx, proc, log_path, parse_line,
-                tracker=tracker)
+                tracker=tracker, abs_timeout_s=abs_timeout_s)
             if killed or rc != 0:
                 if tracker:
                     tracker.finish(key, False)
@@ -1409,9 +1522,37 @@ def run_job(job, sandbox, tracker, args):
     job["started_at"] = time.time()
     cmds = job["commands"](sandbox, args)
     key = job["key"]
-    return _run_commands(job["label"], sandbox, cmds, tracker, key,
-                         lambda i, line: parse_progress_line(key, i, line,
-                                                            tracker))
+    env = None
+    profile_file = None
+    if resource_profiler.enabled():
+        # One profile per job, in the job's own results directory, so it
+        # survives the sandbox cleanup and parallel jobs never share a
+        # file.  The commands in a job run one after another and append
+        # to it in order.
+        env = dict(os.environ)
+        profile_file = os.path.join(os.path.abspath(job["out_dir"]),
+                                    "resource_profile_%s.jsonl" % key)
+        env[resource_profiler.PATH_ENV_VAR] = profile_file
+        env[resource_profiler.JOB_ENV_VAR] = key
+        env[resource_profiler.START_ENV_VAR] = str(job["started_at"])
+        try:
+            os.makedirs(job["out_dir"], exist_ok=True)
+            if os.path.isfile(profile_file):
+                os.remove(profile_file)
+        except OSError:
+            pass
+        resource_profiler.snapshot("job_start", path=profile_file,
+                                   job_key=key, label=job["label"])
+    ok, elapsed = _run_commands(
+        job["label"], sandbox, cmds, tracker, key,
+        lambda i, line: parse_progress_line(key, i, line, tracker),
+        env=env, abs_timeout_s=_job_abs_timeout_s(job, args.network))
+    if profile_file:
+        resource_profiler.snapshot("job_end", path=profile_file,
+                                   duration_s=elapsed, ok=bool(ok),
+                                   job_key=key)
+        resource_profiler.print_summary(profile_file, print_fn=log)
+    return ok, elapsed
 
 # ----------------------------------------------------------------------
 # Metrics (formulas reused from the established scripts, not reinvented)
@@ -3033,7 +3174,11 @@ def run_multiseed(args, argv):
         log("Multi-seed: seed %d starting -> %s" % (s, seed_dirs[s]))
         t0 = time.time()
         try:
-            rc = subprocess.run(cmd).returncode
+            # Each seed picks its own setup profile under its own
+            # results directory, rather than inheriting this one's.
+            _env = {k: v for k, v in os.environ.items()
+                    if k != resource_profiler.PATH_ENV_VAR}
+            rc = subprocess.run(cmd, env=_env).returncode
         except Exception as e:
             log("Multi-seed: seed %d failed to start: %s" % (s, e))
             rc = 1
@@ -3282,7 +3427,8 @@ def parse_args(argv=None):
                     help="parallel workers (default: min(4, jobs))")
     ap.add_argument("--abs-timeout-h", type=float, default=None,
                     help="absolute per-job timeout in hours (default: "
-                         "18, or 14 days for --network baltimore; env "
+                         "18; Baltimore scales it with the job's bigloops, "
+                         "a week for a scenario job; env "
                          "WHOLERUNNER_ABS_TIMEOUT_H). 0 = no cap.")
     ap.add_argument("--phase-timeout-h", type=float, default=None,
                     help="Phase A hard deadline in hours (default: "
@@ -3366,6 +3512,26 @@ def parse_args(argv=None):
     ap.add_argument("--test4-force-rerun", action="store_true",
                     help="Test 4: ignore existing results/test1/ outputs and "
                          "rerun Test 1 before validating")
+    ap.add_argument("--profile-resources", action="store_true",
+                    help="record resource snapshots (Python and DTALite "
+                         "memory, system RAM and swap, CPU, phase "
+                         "durations) as JSON lines, one file per job in "
+                         "that job's results directory, plus a short "
+                         "summary when each job ends. Off by default; "
+                         "DTALITE_PROFILE_RESOURCES=1 does the same "
+                         "thing, including for scripts run on their own. "
+                         "Profiling never changes a result and a "
+                         "profiler failure never fails a run.")
+    ap.add_argument("--emissions", action="store_true",
+                    help="Baltimore: turn DTALite's emission post-pass "
+                         "back on for every call, as it was before "
+                         "2026-12-17. It is off by default now because "
+                         "emissions are secondary metrics and the "
+                         "post-pass runs after loading, so skipping it "
+                         "cannot move a vehicle; the emission columns "
+                         "in the summaries read 0.0 until this flag is "
+                         "given. Sioux Falls settings are untouched "
+                         "either way.")
     ap.add_argument("--skip-aggregation", action="store_true",
                     help="Test 2: run both MPR sweeps but skip the "
                          "mpr_aggregate.py step")
@@ -3482,25 +3648,37 @@ def main(argv=None):
                if args.warmup_agents is not None
                else "scale %.2f" % args.warmup_scale))
     BASELINE_LEVEL = args.baseline_level
-    # Absolute timeout caps: CLI > env > network default (Baltimore
-    # 14 days, effectively unlimited for a calibration/battery run;
-    # Sioux Falls 18 h). 0 disables the cap.
-    for _flag, _env, _attr in (
+    # Absolute timeout caps: CLI > env > network default. Sioux Falls
+    # keeps 18 h for both. Baltimore's defaults aren't flat numbers any
+    # more -- _job_abs_timeout_s scales each job with its bigloops and
+    # _phase_timeout_s sums the jobs -- so the values set here are only
+    # the fallback for anything that doesn't go through those helpers.
+    # 0 disables a cap.
+    global _ABS_TIMEOUT_EXPLICIT, _PHASE_TIMEOUT_EXPLICIT
+    for _flag, _env, _attr, _explicit in (
             (args.abs_timeout_h, "WHOLERUNNER_ABS_TIMEOUT_H",
-             "_RUN_ABS_S"),
+             "_RUN_ABS_S", "_ABS_TIMEOUT_EXPLICIT"),
             (args.phase_timeout_h, "WHOLERUNNER_PHASE_TIMEOUT_H",
-             "_PHASE_A_TIMEOUT_S")):
+             "_PHASE_A_TIMEOUT_S", "_PHASE_TIMEOUT_EXPLICIT")):
         if _flag is not None:
             _val = float("inf") if _flag <= 0 else _flag * 3600
+            globals()[_explicit] = True
         elif os.environ.get(_env):
             _val = globals()[_attr]  # env already applied at import
+            globals()[_explicit] = True
         elif args.network == "baltimore":
-            _val = 14 * 24 * 3600
+            _val = 7 * 24 * 3600
         else:
             _val = 18 * 3600
         globals()[_attr] = _val
-    log("timeouts: abs %.1f h, phase %.1f h"
-        % (_RUN_ABS_S / 3600, _PHASE_A_TIMEOUT_S / 3600))
+    if args.network == "baltimore" and not (_ABS_TIMEOUT_EXPLICIT
+                                            and _PHASE_TIMEOUT_EXPLICIT):
+        log("timeouts: Baltimore caps scale with the jobs asked for "
+            "(48 h a bigloop, retry included, a week a scenario job); "
+            "--abs-timeout-h/--phase-timeout-h still override them")
+    else:
+        log("timeouts: abs %.1f h, phase %.1f h"
+            % (_RUN_ABS_S / 3600, _PHASE_A_TIMEOUT_S / 3600))
     if args.stall_timeout_min <= 0:
         _RUN_STALL_S = float('inf')
     else:
@@ -3542,6 +3720,17 @@ def main(argv=None):
 
     data_dir = os.path.abspath(args.data_dir)
     results_root = os.path.abspath(args.results_dir)
+    if getattr(args, "profile_resources", False):
+        os.environ[resource_profiler.ENV_VAR] = "1"
+    if resource_profiler.enabled():
+        # Generation and sandbox setup happen before any job exists, so
+        # their snapshots land here; run_job points each job at its own
+        # file from there on.
+        os.environ.setdefault(
+            resource_profiler.PATH_ENV_VAR,
+            os.path.join(results_root, "resource_profile_setup.jsonl"))
+        resource_profiler.snapshot("run_start", network=args.network,
+                                   emissions=bool(args.emissions))
     temp_root = os.path.abspath(os.path.join(os.getcwd(), "temp", "run_%d" % os.getpid()))
     if not os.path.isdir(data_dir):
         print("ERROR: data dir not found: %s" % data_dir, file=sys.stderr)
@@ -3848,7 +4037,8 @@ def main(argv=None):
     def _overrides_for(level):
         return baltimore_settings_overrides(
             args.network, scale_factors.get(level, 1.0),
-            warmup=_needs_960_window(level))
+            warmup=_needs_960_window(level),
+            emissions=getattr(args, "emissions", False))
 
     def _window_start_for(level):
         # Widen the demand window to 960 whenever departures can
@@ -3896,7 +4086,9 @@ def main(argv=None):
     max_workers = args.max_workers or min(4, max(1, n_jobs))
 
     if n_jobs or pending:
-        # _PHASE_A_TIMEOUT_S set in main() (Baltimore: 14 days).
+        # Phase deadline: a Baltimore default sums the job caps,
+        # since its jobs run one at a time and its bigloops are serial
+        # inside them. An explicit flag or env value wins outright.
         _POLL_INTERVAL_S = 10.0
 
         def _collect_now(key):
@@ -4017,6 +4209,9 @@ def main(argv=None):
             # its future (e.g. a stuck pipe reader), it hangs forever.
             # Polling fut.done() with a hard deadline guarantees forward
             # progress no matter what the workers do.
+            _PHASE_A_TIMEOUT_S = _phase_timeout_s(jobs, args.network)
+            log("Phase A deadline: %s for %d job(s)"
+                % (fmt_min(_PHASE_A_TIMEOUT_S), len(jobs)))
             _deadline = time.monotonic() + _PHASE_A_TIMEOUT_S
             _processed_keys = set()
             while True:

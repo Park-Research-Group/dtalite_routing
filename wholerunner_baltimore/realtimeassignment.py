@@ -49,6 +49,19 @@ def _dict_to_dense(d, shape):
     return arr
 
 
+def _od_to_route_rows(routelocation):
+    """{(origin, destination): [routelocation row, ...]}, rows ascending.
+
+    The same rows the per-agent np.where mask returned, without scanning
+    a table that holds a row per route slot for every real-time agent.
+    """
+    rows = {}
+    for r in range(routelocation.shape[0]):
+        rows.setdefault((routelocation[r, 0], routelocation[r, 1]),
+                        []).append(r)
+    return rows
+
+
 def comrealtimeassignment(
     itr,
     outer_itr,
@@ -102,6 +115,98 @@ def comrealtimeassignment(
     ).to_numpy(dtype=float)
     _oc = netconfig.OD_COLS
     agent_od_all = S.iloc[:, [_oc[0], _oc[1]]].to_numpy(dtype=float)
+
+    # --------------------------------------------------
+    # Agents departing in this phase
+    # (MATLAB: (TIME_START+phlength*(itr-1), TIME_START+phlength*itr])
+    # --------------------------------------------------
+    period_mask = (
+        (agent_dep_all > netconfig.TIME_START + phlength * (itr - 1))
+        & (agent_dep_all <= netconfig.TIME_START + phlength * itr)
+    )
+    p_idx = np.where(period_mask)[0]
+    p_agent = np.column_stack([agent_id_all[p_idx], agent_dep_all[p_idx]])
+
+    # -1 marks "no valid route found". Every period agent is
+    # pre-filled with its existing (nchoice, rposition) first, so an
+    # unprocessable realtime agent keeps its prior assignment instead
+    # of the old silent (0, 0) default -- a valid choiceset index.
+    # Prefill by FILE ROW (s_row), not by agent_id: nchoice,
+    # rposition and user are all row-indexed, but agent IDs are
+    # only row indices on Sioux Falls. On Baltimore (IDs like
+    # 48560234) the old agent_id indexing failed its guard for
+    # every agent, leaving -1, and comassignment then wrote
+    # choiceset[-1, -1] -- the last OD's last route -- for every
+    # non-realtime agent, which DTALite rejects as infeasible.
+    rtchoice = np.full(len(p_idx), -1, dtype=int)
+    updaterposition = np.full(len(p_idx), -1, dtype=int)
+    pre_choice = np.zeros(len(p_idx), dtype=int)
+
+    realtime_set = set(int(x) for x in np.asarray(realtime_user).ravel())
+    nchoice_arr = np.asarray(nchoice).reshape(-1)
+    rposition_arr = np.asarray(rposition).reshape(-1)
+
+    for row, s_row in enumerate(p_idx):
+        agent_id = int(agent_id_all[s_row])
+
+        if not (0 <= s_row < nchoice_arr.size
+                and 0 <= s_row < rposition_arr.size):
+            raise ValueError(
+                "agent_id %d has row %d outside nchoice/rposition "
+                "size (%d, %d); refusing to keep -1"
+                % (agent_id, s_row, nchoice_arr.size,
+                  rposition_arr.size))
+        rtchoice[row] = int(nchoice_arr[s_row])
+        updaterposition[row] = int(rposition_arr[s_row])
+
+    if (rtchoice < 0).any() or (updaterposition < 0).any():
+        bad = int(np.where(rtchoice < 0)[0][0]) \
+            if (rtchoice < 0).any() \
+            else int(np.where(updaterposition < 0)[0][0])
+        raise ValueError(
+            "prefill left -1 for period agent row %d (agent_id %d); "
+            "-1 must never reach comassignment's choiceset lookup"
+            % (bad, int(agent_id_all[p_idx[bad]])))
+
+
+    # The routes this phase's real-time agents can choose between,
+    # worked out before any of the big tables are read.  Pricing used to
+    # cover the whole choice set in all six phases, so a run with no
+    # real-time agents still read output_agent.csv and the TD-link table
+    # six times and priced every route six times over.  The selection
+    # below is the agent loop's own, including taking f from the first
+    # matching routelocation row and applying every matching route
+    # column to that row, and the loop reuses it rather than redoing it.
+    # tt comes back holding only the priced slots; comassignment passes
+    # it up to msa.py, which doesn't read it.
+    _od_to_rows = _od_to_route_rows(routelocation)
+    _agent_routes = {}
+    _needed_slots = set()
+    for s_row in p_idx:
+        if s_row not in realtime_set:
+            continue
+        matches = _od_to_rows.get(
+            (agent_od_all[s_row, 0], agent_od_all[s_row, 1]), [])
+        if len(matches) == 0:
+            continue
+        f = int(routelocation[matches[0], 4])
+        route_ids = sorted(
+            {
+                int(routelocation[m, 3])
+                for m in matches
+                if _normalize_nodes(
+                    choiceset[f, int(routelocation[m, 3])]
+                )
+                is not None
+            }
+        )
+        if not route_ids:
+            continue
+        _agent_routes[int(s_row)] = (f, route_ids)
+        _needed_slots.update((f, r) for r in route_ids)
+    if not _needed_slots:
+        return (rtchoice, updaterposition, {}, np.empty(0), p_agent,
+                pre_choice)
 
     # Observed travel times from the previous DTALite run, row-aligned with
     # the input table (DTALite preserves input row order).
@@ -200,17 +305,16 @@ def comrealtimeassignment(
     path_nodes = np.empty((n_od_rows, n_route_cols), dtype=object)
     path_nodes.fill(None)
 
-    for od_idx in range(n_od_rows):
-        for route_idx in range(n_route_cols):
-            nodes = _normalize_nodes(choiceset[od_idx, route_idx])
-            if nodes is None:
-                continue
-            path_nodes[od_idx, route_idx] = nodes
-            total = 0.0
-            for a, bb in zip(nodes[:-1], nodes[1:]):
-                total += link_len.get((a, bb), 0.0)
-            len_mat[od_idx, route_idx] = total
-            nc[od_idx, route_idx] = len(nodes) - 1
+    for od_idx, route_idx in sorted(_needed_slots):
+        nodes = _normalize_nodes(choiceset[od_idx, route_idx])
+        if nodes is None:
+            continue
+        path_nodes[od_idx, route_idx] = nodes
+        total = 0.0
+        for a, bb in zip(nodes[:-1], nodes[1:]):
+            total += link_len.get((a, bb), 0.0)
+        len_mat[od_idx, route_idx] = total
+        nc[od_idx, route_idx] = len(nodes) - 1
 
     gas = 3.0
 
@@ -225,94 +329,41 @@ def comrealtimeassignment(
     pltt = {}
     fuelcost = {}
 
-    for od_idx in range(n_od_rows):
-        for route_idx in range(n_route_cols):
-            nodes = path_nodes[od_idx, route_idx]
-            if nodes is None:
-                continue
-            path = choiceset[od_idx, route_idx]
+    for od_idx, route_idx in sorted(_needed_slots):
+        nodes = path_nodes[od_idx, route_idx]
+        if nodes is None:
+            continue
+        path = choiceset[od_idx, route_idx]
 
-            observed = None
-            if outer_itr != 1:
-                # MATLAB: agents on this exact (raw string) path departing at
-                # floor(departure) == (k+359); tt = mean, pltt = max.
-                cands = grouped_observations.get(str(path).strip())
-                if cands:
-                    vals = np.array([
-                        tt for dep, tt in cands
-                        if np.floor(dep) == timestamp and np.isfinite(tt)
-                    ])
-                    if vals.size:
-                        observed = vals
+        observed = None
+        if outer_itr != 1:
+            # MATLAB: agents on this exact (raw string) path departing at
+            # floor(departure) == (k+359); tt = mean, pltt = max.
+            cands = grouped_observations.get(str(path).strip())
+            if cands:
+                vals = np.array([
+                    tt for dep, tt in cands
+                    if np.floor(dep) == timestamp and np.isfinite(tt)
+                ])
+                if vals.size:
+                    observed = vals
 
-            if observed is None:
-                tt_val, fc_val = calculate_path_result_guarded(
-                    nodes, timestamp, length_map, tdlink_map, gas,
-                    path_result_cache,
-                )
-                tt[(od_idx, route_idx)] = tt_val
-                pltt[(od_idx, route_idx)] = tt_val
-                fuelcost[(od_idx, route_idx)] = fc_val
-            else:
-                tt[(od_idx, route_idx)] = float(np.mean(observed))
-                pltt[(od_idx, route_idx)] = float(np.max(observed))
-                _, fc_val = calculate_path_result_guarded(
-                    nodes, timestamp, length_map, tdlink_map, gas,
-                    path_result_cache,
-                )
-                fuelcost[(od_idx, route_idx)] = fc_val
-
-    # --------------------------------------------------
-    # Agents departing in this phase
-    # (MATLAB: (TIME_START+phlength*(itr-1), TIME_START+phlength*itr])
-    # --------------------------------------------------
-    period_mask = (
-        (agent_dep_all > netconfig.TIME_START + phlength * (itr - 1))
-        & (agent_dep_all <= netconfig.TIME_START + phlength * itr)
-    )
-    p_idx = np.where(period_mask)[0]
-    p_agent = np.column_stack([agent_id_all[p_idx], agent_dep_all[p_idx]])
-
-    # -1 marks "no valid route found". Every period agent is
-    # pre-filled with its existing (nchoice, rposition) first, so an
-    # unprocessable realtime agent keeps its prior assignment instead
-    # of the old silent (0, 0) default -- a valid choiceset index.
-    # Prefill by FILE ROW (s_row), not by agent_id: nchoice,
-    # rposition and user are all row-indexed, but agent IDs are
-    # only row indices on Sioux Falls. On Baltimore (IDs like
-    # 48560234) the old agent_id indexing failed its guard for
-    # every agent, leaving -1, and comassignment then wrote
-    # choiceset[-1, -1] -- the last OD's last route -- for every
-    # non-realtime agent, which DTALite rejects as infeasible.
-    rtchoice = np.full(len(p_idx), -1, dtype=int)
-    updaterposition = np.full(len(p_idx), -1, dtype=int)
-    pre_choice = np.zeros(len(p_idx), dtype=int)
-
-    realtime_set = set(int(x) for x in np.asarray(realtime_user).ravel())
-    nchoice_arr = np.asarray(nchoice).reshape(-1)
-    rposition_arr = np.asarray(rposition).reshape(-1)
-
-    for row, s_row in enumerate(p_idx):
-        agent_id = int(agent_id_all[s_row])
-
-        if not (0 <= s_row < nchoice_arr.size
-                and 0 <= s_row < rposition_arr.size):
-            raise ValueError(
-                "agent_id %d has row %d outside nchoice/rposition "
-                "size (%d, %d); refusing to keep -1"
-                % (agent_id, s_row, nchoice_arr.size,
-                  rposition_arr.size))
-        rtchoice[row] = int(nchoice_arr[s_row])
-        updaterposition[row] = int(rposition_arr[s_row])
-
-    if (rtchoice < 0).any() or (updaterposition < 0).any():
-        bad = int(np.where(rtchoice < 0)[0][0]) \
-            if (rtchoice < 0).any() \
-            else int(np.where(updaterposition < 0)[0][0])
-        raise ValueError(
-            "prefill left -1 for period agent row %d (agent_id %d); "
-            "-1 must never reach comassignment's choiceset lookup"
-            % (bad, int(agent_id_all[p_idx[bad]])))
+        if observed is None:
+            tt_val, fc_val = calculate_path_result_guarded(
+                nodes, timestamp, length_map, tdlink_map, gas,
+                path_result_cache,
+            )
+            tt[(od_idx, route_idx)] = tt_val
+            pltt[(od_idx, route_idx)] = tt_val
+            fuelcost[(od_idx, route_idx)] = fc_val
+        else:
+            tt[(od_idx, route_idx)] = float(np.mean(observed))
+            pltt[(od_idx, route_idx)] = float(np.max(observed))
+            _, fc_val = calculate_path_result_guarded(
+                nodes, timestamp, length_map, tdlink_map, gas,
+                path_result_cache,
+            )
+            fuelcost[(od_idx, route_idx)] = fc_val
 
     for row, s_row in enumerate(p_idx):
         agent_id = int(agent_id_all[s_row])
@@ -324,29 +375,10 @@ def comrealtimeassignment(
         if s_row not in realtime_set:
             continue
 
-        matches = np.where(
-            (routelocation[:, 0] == agent_od_all[s_row, 0])
-            & (routelocation[:, 1] == agent_od_all[s_row, 1])
-        )[0]
-        if len(matches) == 0:
+        _routes = _agent_routes.get(int(s_row))
+        if _routes is None:
             continue
-
-        # OD index (first dim of the transposed choiceset).
-        f = int(routelocation[matches[0], 4])
-
-        # Route indices available for this OD, ascending (MATLAB j = 1..).
-        route_ids = sorted(
-            {
-                int(routelocation[m, 3])
-                for m in matches
-                if _normalize_nodes(
-                    choiceset[f, int(routelocation[m, 3])]
-                )
-                is not None
-            }
-        )
-        if not route_ids:
-            continue
+        f, route_ids = _routes
 
         def attrs(r):
             return np.array(
@@ -589,6 +621,103 @@ def realtimeassignment_fast(
     }
 
     # ---------------------------------------------------------
+    # Select agents departing in the current period
+    # ---------------------------------------------------------
+
+    period_start = netconfig.TIME_START + phlength * (itr - 1)
+    period_end = netconfig.TIME_START + phlength * itr
+
+    period_mask = (
+        (agent[:, 1] > period_start)
+        & (agent[:, 1] <= period_end)
+    )
+
+    p_agent = agent[period_mask]
+
+    rtchoice = np.full(
+        p_agent.shape[0],
+        -1,
+        dtype=int,
+    )
+
+    updaterposition = np.full(
+        p_agent.shape[0],
+        -1,
+        dtype=int,
+    )
+
+    nchoice_array = np.asarray(nchoice).reshape(-1)
+    rposition_array = np.asarray(rposition).reshape(-1)
+
+    # Give every agent its existing assignment first.
+    # Realtime agents will be updated only when a valid better route exists.
+    # Pre-fill by FILE ROW, not by agent_id: nchoice/rposition are
+    # row-indexed, but agent IDs are sparse under sampling (sampled
+    # from a ~200k pool), so agent_id indexing silently mis-assigned
+    # agents with ID < dsize and left (-1, -1) for the rest. The
+    # agent_id_to_row dict above maps each agent to its file row.
+    for period_row, agent_record in enumerate(p_agent):
+        agent_id = int(agent_record[0])
+        agent_row = agent_id_to_row.get(agent_id)
+
+        if (
+            agent_row is not None
+            and 0 <= agent_row < nchoice_array.size
+            and 0 <= agent_row < rposition_array.size
+        ):
+            rtchoice[period_row] = int(
+                nchoice_array[agent_row]
+            )
+            updaterposition[period_row] = int(
+                rposition_array[agent_row]
+            )
+
+    # ---------------------------------------------------------
+    # Build constant-time lookup structures
+    # ---------------------------------------------------------
+
+    realtime_set = {
+        int(agent_id)
+        for agent_id in np.asarray(realtime_user).ravel()
+    }
+
+
+    # Which route slots can this phase actually choose between?  The
+    # pricing below used to cover the whole choice set in every one of
+    # the six phases of every iteration, including the 100% MPR run,
+    # where there isn't a single real-time agent to read a price.  The
+    # checks here are the agent loop's own checks, endpoint test and
+    # all, so a slot the loop would skip doesn't get priced and a slot
+    # it would read always does.  tt comes back holding only the priced
+    # slots; assignment.py discards it either way.
+    _od_to_rows = _od_to_route_rows(routelocation)
+    _needed_slots = set()
+    for agent_record in p_agent:
+        agent_row = agent_id_to_row.get(int(agent_record[0]))
+        if agent_row is None or agent_row not in realtime_set:
+            continue
+        origin = int(agent_od_values[agent_row, 0])
+        destination = int(agent_od_values[agent_row, 1])
+        for idx in _od_to_rows.get((origin, destination), []):
+            row = int(routelocation[idx, 4])
+            col = int(routelocation[idx, 3])
+            path = choiceset[row, col]
+            if not isinstance(path, str):
+                continue
+            nodes = [int(x) for x in path.split(';') if x.strip()]
+            if len(nodes) < 2:
+                continue
+            if nodes[0] != origin or nodes[-1] != destination:
+                continue
+            _needed_slots.add((row, col))
+    if not _needed_slots:
+        # Nobody in this phase can change route, so the pre-filled
+        # assignment is the answer and the output, TD-link and link
+        # tables don't need reading at all.
+        tt = [[None for _ in range(n_routes)] for _ in range(n_ods)]
+        return rtchoice, updaterposition, tt, np.empty(0), p_agent
+
+    # ---------------------------------------------------------
     # Read output-agent results from the previous assignment
     # ---------------------------------------------------------
 
@@ -745,37 +874,36 @@ def realtimeassignment_fast(
     # Cache static route attributes for duplicate path strings.
     static_path_cache = {}
 
-    for od_index in range(n_ods):
-        for route_index in range(n_routes):
-            path_nodes = normalize_path(
-                choiceset[od_index, route_index]
-            )
+    for od_index, route_index in sorted(_needed_slots):
+        path_nodes = normalize_path(
+            choiceset[od_index, route_index]
+        )
 
-            if path_nodes is None:
-                continue
+        if path_nodes is None:
+            continue
 
-            path_nodes_matrix[od_index, route_index] = path_nodes
+        path_nodes_matrix[od_index, route_index] = path_nodes
 
-            static_result = static_path_cache.get(path_nodes)
+        static_result = static_path_cache.get(path_nodes)
 
-            if static_result is None:
-                total_length = 0.0
+        if static_result is None:
+            total_length = 0.0
 
-                for link_key in zip(
-                    path_nodes[:-1],
-                    path_nodes[1:],
-                ):
-                    link_info = length_map.get(link_key)
+            for link_key in zip(
+                path_nodes[:-1],
+                path_nodes[1:],
+            ):
+                link_info = length_map.get(link_key)
 
-                    if link_info is not None:
-                        total_length += link_info[0]
+                if link_info is not None:
+                    total_length += link_info[0]
 
-                link_count = len(path_nodes) - 1
-                static_result = (total_length, link_count)
-                static_path_cache[path_nodes] = static_result
+            link_count = len(path_nodes) - 1
+            static_result = (total_length, link_count)
+            static_path_cache[path_nodes] = static_result
 
-            len_arr[od_index, route_index] = static_result[0]
-            nc[od_index, route_index] = static_result[1]
+        len_arr[od_index, route_index] = static_result[0]
+        nc[od_index, route_index] = static_result[1]
 
     # ---------------------------------------------------------
     # Calculate travel time, maximum travel time, and fuel cost
@@ -819,121 +947,59 @@ def realtimeassignment_fast(
     # Calculate each unique path result only once.
     unique_route_results = {}
 
-    for od_index in range(n_ods):
-        for route_index in range(n_routes):
-            path_nodes = path_nodes_matrix[
-                od_index, route_index
-            ]
+    for od_index, route_index in sorted(_needed_slots):
+        path_nodes = path_nodes_matrix[
+            od_index, route_index
+        ]
 
-            if path_nodes is None:
-                continue
+        if path_nodes is None:
+            continue
 
-            _raw_path = choiceset[od_index, route_index]
-            if not isinstance(_raw_path, str):
-                _raw_path = str(_raw_path)
-            observed_result = path_observations.get(_raw_path.strip())
+        _raw_path = choiceset[od_index, route_index]
+        if not isinstance(_raw_path, str):
+            _raw_path = str(_raw_path)
+        observed_result = path_observations.get(_raw_path.strip())
 
-            calculated_result = unique_route_results.get(path_nodes)
+        calculated_result = unique_route_results.get(path_nodes)
 
-            if calculated_result is None:
-                calculated_result = calculate_path_result_guarded(
-                    path_nodes,
-                    td_departure_time,
-                    length_map,
-                    tdlink_map,
-                    gas,
-                    path_result_cache,
-                )
-                unique_route_results[path_nodes] = calculated_result
-
-            calculated_tt, fuel_value = calculated_result
-
-            if observed_result is None:
-                mean_tt = calculated_tt
-                maximum_tt = calculated_tt
-            else:
-                mean_tt, maximum_tt = observed_result
-
-            mean_tt = float(mean_tt)
-            maximum_tt = float(maximum_tt)
-            fuel_value = float(fuel_value)
-
-            tt[od_index][route_index] = {
-                period_key: mean_tt
-            }
-
-            pltt[od_index][route_index] = {
-                period_key: maximum_tt
-            }
-
-            fuelcost[od_index][route_index] = {
-                period_key: fuel_value
-            }
-
-            current_tt[od_index, route_index] = mean_tt
-            current_pltt[od_index, route_index] = maximum_tt
-            current_fuelcost[od_index, route_index] = fuel_value
-
-    # ---------------------------------------------------------
-    # Select agents departing in the current period
-    # ---------------------------------------------------------
-
-    period_start = netconfig.TIME_START + phlength * (itr - 1)
-    period_end = netconfig.TIME_START + phlength * itr
-
-    period_mask = (
-        (agent[:, 1] > period_start)
-        & (agent[:, 1] <= period_end)
-    )
-
-    p_agent = agent[period_mask]
-
-    rtchoice = np.full(
-        p_agent.shape[0],
-        -1,
-        dtype=int,
-    )
-
-    updaterposition = np.full(
-        p_agent.shape[0],
-        -1,
-        dtype=int,
-    )
-
-    nchoice_array = np.asarray(nchoice).reshape(-1)
-    rposition_array = np.asarray(rposition).reshape(-1)
-
-    # Give every agent its existing assignment first.
-    # Realtime agents will be updated only when a valid better route exists.
-    # Pre-fill by FILE ROW, not by agent_id: nchoice/rposition are
-    # row-indexed, but agent IDs are sparse under sampling (sampled
-    # from a ~200k pool), so agent_id indexing silently mis-assigned
-    # agents with ID < dsize and left (-1, -1) for the rest. The
-    # agent_id_to_row dict above maps each agent to its file row.
-    for period_row, agent_record in enumerate(p_agent):
-        agent_id = int(agent_record[0])
-        agent_row = agent_id_to_row.get(agent_id)
-
-        if (
-            agent_row is not None
-            and 0 <= agent_row < nchoice_array.size
-            and 0 <= agent_row < rposition_array.size
-        ):
-            rtchoice[period_row] = int(
-                nchoice_array[agent_row]
+        if calculated_result is None:
+            calculated_result = calculate_path_result_guarded(
+                path_nodes,
+                td_departure_time,
+                length_map,
+                tdlink_map,
+                gas,
+                path_result_cache,
             )
-            updaterposition[period_row] = int(
-                rposition_array[agent_row]
-            )
+            unique_route_results[path_nodes] = calculated_result
 
-    # ---------------------------------------------------------
-    # Build constant-time lookup structures
-    # ---------------------------------------------------------
+        calculated_tt, fuel_value = calculated_result
 
-    realtime_set = {
-        int(agent_id)
-        for agent_id in np.asarray(realtime_user).ravel()
-    }
+        if observed_result is None:
+            mean_tt = calculated_tt
+            maximum_tt = calculated_tt
+        else:
+            mean_tt, maximum_tt = observed_result
+
+        mean_tt = float(mean_tt)
+        maximum_tt = float(maximum_tt)
+        fuel_value = float(fuel_value)
+
+        tt[od_index][route_index] = {
+            period_key: mean_tt
+        }
+
+        pltt[od_index][route_index] = {
+            period_key: maximum_tt
+        }
+
+        fuelcost[od_index][route_index] = {
+            period_key: fuel_value
+        }
+
+        current_tt[od_index, route_index] = mean_tt
+        current_pltt[od_index, route_index] = maximum_tt
+        current_fuelcost[od_index, route_index] = fuel_value
 
     # ---------------------------------------------------------
     # Assign routes to current-period agents
@@ -959,10 +1025,7 @@ def realtimeassignment_fast(
         origin = int(agent_od_values[agent_row, 0])
         destination = int(agent_od_values[agent_row, 1])
 
-        matches = np.where(
-            (routelocation[:,0] == origin) & 
-            (routelocation[:,1] == destination) 
-        )[0]
+        matches = _od_to_rows.get((origin, destination), [])
 
         if len(matches) == 0:
             continue

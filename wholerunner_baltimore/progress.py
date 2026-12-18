@@ -11,6 +11,9 @@ output (by default it is silenced to keep the bars readable).
 import glob
 import os
 import sys
+import time
+
+import resource_profiler
 
 try:
     from tqdm import tqdm as _tqdm
@@ -72,17 +75,35 @@ def get_pbar(bigloop, total=20, position=None):
 def dtalite_timeout():
     """Per-call DTALite timeout in seconds.
 
-    900 s is ample for Sioux Falls. A Baltimore call re-allocates
-    ~47 GB of link MOE arrays on a 430k-link network, and at full
-    demand a single call can legitimately exceed 900 s (Halbert's
-    full-demand iterations ran ~33 min end to end), so Baltimore
-    gets 3600 s. The timeout is only a hang guard; it does not
-    change any computation.
+    900 s is ample for Sioux Falls and hasn't changed. Baltimore gets
+    2 h, up from 1 h, because 1 h sat right on top of the observed
+    work: a 700k-agent UE iteration took about 58 minutes end to end
+    with emissions on, and scenarios_ue.py already allowed 5400 s for
+    the same call that this function capped at 3600. A Proposed call
+    at the same demand, on a box that's also holding the Python side
+    of the bigloop, had no real margin left. Emissions off should
+    shorten each call, but nobody has measured by how much yet, and a
+    hang guard isn't the place to bank an unmeasured saving. Two hours
+    is a little over twice the slowest iteration we've seen, so a
+    genuinely stuck DTALite still dies the same afternoon rather than
+    holding a bigloop's 48 h budget hostage.
+
+    DTALITE_CALL_TIMEOUT_S overrides either network. The timeout only
+    decides when a call counts as hung; it doesn't change any
+    computation that finishes.
     """
+    raw = os.environ.get("DTALITE_CALL_TIMEOUT_S")
+    if raw:
+        try:
+            override = float(raw)
+        except ValueError:
+            override = 0.0
+        if override > 0:
+            return override
     try:
         import netconfig
         if netconfig.is_baltimore():
-            return 3600
+            return 7200
     except Exception:
         pass
     return 900
@@ -147,7 +168,7 @@ def kill_dtalite_leftovers(proc=None):
 
 
 def run_dtalite_call(cmd, cwd=None, timeout=None, stdout=None,
-                     stderr=None):
+                     stderr=None, phase="dtalite", iteration=None):
     """subprocess.run(check=True) equivalent that owns its child tree.
 
     The child starts in its own process group/session; on timeout
@@ -161,12 +182,21 @@ def run_dtalite_call(cmd, cwd=None, timeout=None, stdout=None,
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
+    resource_profiler.snapshot(phase + "_before", iteration=iteration)
+    _t0 = time.time()
     proc = subprocess.Popen(cmd, **kwargs)
+    sampler = resource_profiler.ChildSampler(proc.pid).start()
     try:
         returncode = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_process_tree(proc)
+        resource_profiler.snapshot(phase + "_after", iteration=iteration,
+                                   duration_s=time.time() - _t0,
+                                   timed_out=True, **sampler.stop())
         raise
+    resource_profiler.snapshot(phase + "_after", iteration=iteration,
+                               duration_s=time.time() - _t0,
+                               returncode=returncode, **sampler.stop())
     if returncode != 0:
         raise subprocess.CalledProcessError(returncode, cmd)
     return proc

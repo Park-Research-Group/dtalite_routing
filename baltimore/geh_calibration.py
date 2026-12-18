@@ -33,11 +33,13 @@ Simulated volume comes from the LinkMOE file. DTALite writes one row per
 directed link with total_link_volume (the sum of the vol_h1..vol_h24 hourly
 columns, verified on Sioux Falls output) and hourly columns vol_hN. The
 bins are labeled by the hour they END at (verified on the 400k Baltimore
-runs, 2026-12-12): 17:00-18:00 peak travel lands in vol_h18 and vol_h17
-is empty. The headline GEH compares the observed hour (--hour, default
-17, the model's departure hour) against the matching vol_h column,
-falling back to the dominant populated column when the nominal one is
-empty. The per-station CSV also carries the following-hour comparison
+runs, 2026-12-12, and on the full-demand warmup run, 2026-12-17):
+17:00-18:00 peak travel lands in vol_h18, while vol_h17 is the
+16:00-17:00 warmup hour when warmup agents are present. The headline GEH
+therefore compares the observed clock hour (--hour, default 17) against
+vol_h<hour+1>. It falls back to the dominant populated column only when
+that hour-ending column carries no data, which can indicate
+simulation-relative bins. The per-station CSV also carries the following-hour comparison
 (18:00 tail under the hour-ending convention) and the total-volume
 comparison.
 
@@ -536,45 +538,49 @@ def run_geh(args):
           % (n_linkmoe,
              {h: int(round(t)) for h, t in sorted(hour_totals.items())
               if t > 0}))
-    # Effective simulated hour: the requested hour column must actually
-    # carry data. Checking only "any vol_h column exists" let a file
-    # whose vol_h17 is empty (e.g. simulation-relative bins where only
-    # vol_h1 is populated) silently score the headline GEH against 0
-    # simulated volume. Fall back to the dominant populated column
-    # (with a NOTE), or to total_link_volume when there is no hourly
-    # data at all.
+    # DTALite labels hourly bins by the hour they END at. Clock hour
+    # 17 (17:00-18:00) is therefore vol_h18, even when vol_h17 is
+    # populated by 16:00-17:00 warmup travel. The previous logic only
+    # shifted when vol_h17 was empty, so the first warmup run silently
+    # scored warmup-hour volume against observed 17:00 (2026-12-17).
+    # Use the hour-ending column whenever it carries data. Fall back
+    # to the dominant populated column only when it does not, which
+    # covers simulation-relative bins (e.g. only vol_h1 populated),
+    # or to total_link_volume when there is no hourly data at all.
     hour = args.hour
-    other_hour = 16 if hour == 17 else 17
-    eff_hour = hour
+    eff_hour = hour + 1
     if args.sim_col:
         print("Simulated volume column override: %s" % args.sim_col)
+        # A vol_hN override still gets a following-hour comparison
+        # from vol_h(N+1); other columns have no known next hour.
+        if args.sim_col.startswith("vol_h"):
+            try:
+                eff_hour = int(args.sim_col[5:])
+            except ValueError:
+                pass
     elif hour_totals:
         peak_h = max(hour_totals, key=lambda h: hour_totals[h])
         print("Dominant simulated hour column: vol_h%d (%s vehicles)"
               % (peak_h, format(int(round(hour_totals[peak_h])), ",")))
-        if hour_totals.get(hour, 0.0) <= 0.0:
-            eff_hour = peak_h
+        if hour_totals.get(eff_hour, 0.0) > 0.0:
+            print("Hour-ending bins: observed %d:00 compares against "
+                  "vol_h%d." % (hour, eff_hour))
+        else:
             print("NOTE: vol_h%d is empty, so the headline GEH uses "
                   "vol_h%d (the dominant populated column) instead; "
                   "the hourly bins may be simulation-relative rather "
                   "than clock hours. Use --sim-col to override."
-                  % (hour, peak_h))
-        elif peak_h != hour:
-            print("NOTE: the dominant column is vol_h%d, not vol_h%d -- "
-                  "the hourly bins may be simulation-relative rather than "
-                  "clock hours. Check the totals above; use --sim-col to "
-                  "override." % (peak_h, hour))
+                  % (eff_hour, peak_h))
+            eff_hour = peak_h
         has_hourly = hour_totals.get(eff_hour, 0.0) > 0.0
     else:
         has_hourly = False
-    # DTALite labels hourly bins by the hour they END at: the
-    # 17:00-18:00 peak travel lands in vol_h18, vol_h17 is empty.
-    # shift maps clock hour -> vol_h column (vol_h(hour + shift)).
-    # The secondary comparison is the next clock hour under that
-    # convention (18:00 tail), or 16:00 when bins are hour-starting.
-    shift = eff_hour - hour
-    other_obs_hour = hour + 1 if shift else other_hour
-    sim_other_col = other_obs_hour + shift
+    # The secondary comparison is the following clock hour. Under
+    # hour-ending bins that is one vol_h column past the headline;
+    # in the dominant-column fallback it is likewise the next column,
+    # scored against the next observed hour.
+    other_obs_hour = hour + 1
+    sim_other_col = eff_hour + 1
     out_rows = []
     unmatched = []
     for st in stations:
@@ -632,7 +638,8 @@ def run_geh(args):
         sim_t = two_way("total")
         if args.sim_col:
             sim_h = two_way_extra()
-            sim_o = two_way_extra()
+            # sim_o already reads vol_h(eff_hour+1) for a vol_hN
+            # override; do not duplicate the headline column here.
             has_hourly = True
         geh_h = geh(sim_h if has_hourly else sim_t, obs_h)
         geh_o = geh(sim_o if has_hourly else sim_t, obs_o)
@@ -859,8 +866,8 @@ def main(argv=None):
                         help="max station-to-link snap distance in miles")
     parser.add_argument("--sim-col", default=None,
                         help="LinkMOE column for simulated volume "
-                             "(default: vol_h<hour> if present, else "
-                             "total_link_volume)")
+                             "(default: vol_h<hour+1>, because DTALite "
+                             "bins are hour-ending)")
     parser.add_argument("--diff", nargs=2, metavar=("LINKMOE_A", "LINKMOE_B"),
                         help="diff mode: compare two LinkMOE files (B - A)")
     parser.add_argument("--ee-links", default=None,

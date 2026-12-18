@@ -317,7 +317,14 @@ def fake_comassignment_factory():
     return fake_comassignment
 
 
-def stub_run_pysim(data_dir, timeout, label, stdout=None):
+def stub_run_pysim(data_dir, timeout, label, stdout=None, **kw):
+    # **kw because the real run_pysim grew an iteration= keyword for the
+    # resource profiler, and msa.py, msa_ue.py and scenarios_ue.py all
+    # pass it. A stub that mirrors today's signature exactly breaks on
+    # the next keyword, and it broke quietly: main() caught the
+    # TypeError, printed the traceback into the log, and still exited 0
+    # with 19 checks instead of 52. The stub doesn't care about any of
+    # these arguments, so it shouldn't have an opinion about them.
     write_engine_outputs(data_dir)
 
 
@@ -631,6 +638,11 @@ def main():
     except Exception:
         import traceback
         traceback.print_exc()
+        # An exception is a failure, not a shorter test. Without this
+        # the run exits 0 having silently skipped every check after the
+        # one that blew up, which is how a broken engine stub passed.
+        check("test suite ran to completion", False,
+              "exception above; later checks did not run")
     finally:
         os.chdir(start_cwd)
         sys.stdout = old_stdout

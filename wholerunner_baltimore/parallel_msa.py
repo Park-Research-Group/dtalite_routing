@@ -28,8 +28,7 @@ Each worker process:
 4. copies that iteration's result files back to the real ``DTALite_Files/``,
 5. deletes ``RunX/`` to reclaim disk space.
 
-Only process-based parallelism is used (``concurrent.futures`` with
-``max_workers``).  Threads are *not* safe here because ``os.chdir()`` is
+Only process-based parallelism is used (``one process per bigloop, ``max_workers`` at a time).  Threads are *not* safe here because ``os.chdir()`` is
 process-global state.
 
 New parallel-safe versions provided
@@ -54,7 +53,6 @@ Notes
   (see ``runner_parallel.py``).
 """
 
-import concurrent.futures
 import contextlib
 import multiprocessing
 import os
@@ -98,41 +96,88 @@ SANDBOX_PREFIX = "Run"
 # indefinitely at 100%%).
 BIGLOOP_TIMEOUT_S = 3600
 
-#: Per-bigloop wall-clock budget, measured from batch submission. A bigloop
-#: still pending after this long is killed and marked failed (then retried
+#: Per-bigloop wall-clock budget, measured from the bigloop's own start.
+#: A bigloop still pending after this long is killed and marked failed (then retried
 #: once) instead of holding the whole sweep hostage. Normal bigloops take
 #: ~40-45 min; this gives a comfortable margin. A dynamic timeout (2x the
 #: median peer duration, once >=3 bigloops finish) can fire earlier.
 PER_BIGLOOP_TIMEOUT_S = 3000
 
-#: Worker self-watchdog. A daemon thread inside each pool worker calls
+#: Worker self-watchdog. A daemon thread inside each worker calls
 #: os._exit(2) if the worker is still alive after this long. This converts
 #: ANY worker-side hang (infinite loop, deadlocked I/O, stuck teardown --
 #: e.g. the observed "20/20 done but never returned" hang) into a loud
-#: failure the parent sees as BrokenProcessPoolError, instead of hanging
+#: failure the parent sees as a worker that died without a result,
+#: instead of hanging
 #: the sweep. Must exceed PER_BIGLOOP_TIMEOUT_S so the parent's orderly
 #: per-bigloop timeout normally fires first; this is the backstop for when
 #: the parent itself cannot act.
 WORKER_WATCHDOG_S = 3300
 
-#: How many times a failed/timed-out bigloop is retried with a fresh worker
-#: pool before being recorded as a permanent failure.
+#: How many times a failed/timed-out bigloop is retried in a fresh worker
+#: process before being recorded as a permanent failure.
 MAX_RETRIES = 1
 
 
+# Floor for the dynamic (peer-median) timeout. A module variable rather
+# than a literal so the tests can shrink it; production never touches it.
+_DYNAMIC_TIMEOUT_FLOOR_S = 1800.0
+
+
 def _timeouts_for_network(network):
-    """Wall-clock budgets (per-bigloop, watchdog, absolute) in seconds.
+    """(per-bigloop, worker watchdog, one-wave absolute, dynamic?) seconds.
 
     The module constants above are sized for Sioux Falls (~40-45 min
-    per bigloop). A Baltimore bigloop runs 18 DTALite calls at
-    ~20 min each (~6 h), so it needs much larger budgets -- with the
-    Sioux Falls values the parent killed a healthy worker at 3006 s
-    during iteration 3 (run_46336, v34 fix).
+    per bigloop) and Sioux Falls keeps them exactly, dynamic tightening
+    included.
+
+    Baltimore needs real numbers instead of scaled-up guesses. A
+    Proposed or UE-guidance bigloop makes up to 26 DTALite calls -- 18
+    MSA iterations, the six comassignment phases, predict and actual --
+    and a 700k-agent UE iteration took about 58 minutes end to end with
+    emissions on, Python included. Even if emissions off doesn't help
+    at all, 26 calls at that pace plus the assignment work between them
+    lands somewhere around a day, and a heavier seed or a slower week
+    on the lab box could stretch it well past that. The old 12 h cap
+    couldn't hold a healthy bigloop, let alone a slow one. 48 h gives
+    roughly twice the expected worst case, which is the right shape
+    for a hang guard: a bigloop that's actually stuck in DTALite dies
+    much sooner on the per-call timeout (progress.dtalite_timeout,
+    2 h for Baltimore), so this cap only has to catch Python-side
+    hangs and workers that stop making progress between calls.
+
+    Dynamic tightening stays off for Baltimore. Bigloops in one sweep
+    aren't peers there -- a 0% MPR bigloop runs every real-time phase
+    and a 100% one runs almost none of them, and convergence can end
+    one bigloop at iteration 12 and the next at 18 -- so twice the
+    median of whichever bigloops happened to finish first isn't
+    evidence that a slower one is hung. Sioux Falls bigloops are
+    homogeneous enough that the dynamic cap earns its keep.
+
+    DTALITE_BIGLOOP_TIMEOUT_S overrides the per-bigloop budget for
+    either network; the watchdog and the batch backstop keep their
+    margins over whatever it says. These budgets only decide when a
+    run is declared hung. They can't change what a bigloop that
+    finishes computes.
     """
     if network == 'baltimore':
-        return 43200.0, 46800.0, 50400.0
-    return (float(PER_BIGLOOP_TIMEOUT_S), float(WORKER_WATCHDOG_S),
-            float(BIGLOOP_TIMEOUT_S))
+        per_bigloop, watchdog_margin, absolute_margin = 48*3600.0, 3600.0, 7200.0
+        dynamic = False
+    else:
+        per_bigloop = float(PER_BIGLOOP_TIMEOUT_S)
+        watchdog_margin = float(WORKER_WATCHDOG_S) - per_bigloop
+        absolute_margin = float(BIGLOOP_TIMEOUT_S) - per_bigloop
+        dynamic = True
+    raw = os.environ.get('DTALITE_BIGLOOP_TIMEOUT_S')
+    if raw:
+        try:
+            override = float(raw)
+        except ValueError:
+            override = 0.0
+        if override > 0:
+            per_bigloop = override
+    return (per_bigloop, per_bigloop + watchdog_margin,
+            per_bigloop + absolute_margin, dynamic)
 
 
 # Budgets for the batch currently running; run_parallel_msa() sets this
@@ -441,16 +486,16 @@ def runner_schedule(n=11):
 
 
 def _worker_initializer():
-    """Executor initializer: arm watchdog once per worker process.
+    """Arm the watchdog for this worker process.
 
-    Called once when each pool worker process starts (via the executor's
-    `initializer` parameter), NOT per-task. This prevents the bug where
-    Task 1's watchdog would fire during Task 2 on a reused worker.
-
-    The watchdog measures worker LIFETIME (not task time). If a worker
-    process is alive longer than WORKER_WATCHDOG_S, it is assumed stuck
-    and killed via os._exit(2). Per-task stuckness is handled by the
-    parent's per-bigloop timeout.
+    _task_process calls this once, at the start of the only bigloop the
+    process will ever run. The pool version armed it once per reused
+    worker, which measured worker lifetime rather than task time: at
+    one worker, the first bigloop's watchdog would fire in the middle
+    of a healthy later bigloop. Now the two are the same interval, and
+    the budget sits above the per-bigloop timeout so the parent's
+    orderly kill normally happens first. This is the backstop for when
+    the parent itself can't act.
     """
     def _watchdog():
         # Spawned workers re-import this module, so parent-set globals do
@@ -494,59 +539,66 @@ def _msa_worker(task):
     *spawn* start method on Windows).  ``task`` is a plain dict of keyword
     arguments for ``msa_parallel``.
 
-    Note: the watchdog is armed via the executor's `initializer`
-    (_worker_initializer), not here. This ensures it runs once per worker
-    process lifetime, not per-task.
-
-    Writes a start-timestamp file so the parent can measure per-task
-    timeout from actual execution start (not submission time). This
-    prevents queued tasks from being killed by the batch-level timeout.
+    The watchdog is armed by _task_process before this runs, and the
+    parent times the bigloop from the moment it launches the process,
+    so no start-timestamp file is needed any more.
     """
-    # Record actual start time for per-task timeout measurement
-    try:
-        import os
-        ts_dir = task.get("_timestamp_dir")
-        if ts_dir:
-            bl = task.get("bigloop", "?")
-            ts_file = os.path.join(ts_dir, f"started_{bl}.ts")
-            with open(ts_file, "w") as tf:
-                tf.write(str(time.monotonic()))
-    except Exception:
-        pass
     # Remove internal keys before passing to msa_parallel
     task = {k: v for k, v in task.items() if not k.startswith("_")}
     return msa_parallel(**task)
 
 
 
-def _kill_all_workers():
-    """Aggressively terminate all child worker processes.
+def _kill_worker_tree(proc):
+    """Kill one worker process and everything it launched.
 
-    Uses taskkill /F /T on Windows (kills entire process tree) and
-    os.kill(SIGKILL) on POSIX. Called after the executor shuts down to
-    ensure no spinning workers survive as orphans.
+    taskkill /F /T on Windows takes the whole tree, DTALite child
+    included, even though progress.py starts DTALite in its own process
+    group. POSIX gets SIGKILL on the worker itself; a DTALite child in
+    its own session can survive that, which is the same limit the old
+    pool-wide kill had, and production runs on Windows. Scoped to this
+    one worker on purpose: a hung bigloop shouldn't take healthy
+    siblings down with it.
     """
-    killed = 0
-    for child in multiprocessing.active_children():
-        try:
-            pid = child.pid
-            if sys.platform == "win32":
-                subprocess.run(
-                    ["taskkill", "/F", "/PID", str(pid), "/T"],
-                    capture_output=True, timeout=10,
-                )
-            else:
-                os.kill(pid, 9)  # SIGKILL
-            killed += 1
-        except Exception:
-            pass
-    # Second pass: terminate() anything still listed
-    for child in multiprocessing.active_children():
-        try:
-            child.terminate()
-        except Exception:
-            pass
-    return killed
+    if proc is None or not proc.is_alive():
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(proc.pid), "/T"],
+                capture_output=True, timeout=10,
+            )
+        else:
+            os.kill(proc.pid, 9)  # SIGKILL
+    except Exception:
+        pass
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    proc.join(timeout=10)
+
+
+def _task_process(worker_fn, task, result_queue):
+    """Run one bigloop in this process and report the outcome.
+
+    The watchdog gets armed here, at the start of the only task this
+    process will ever run, so worker lifetime and task time are the
+    same thing and the watchdog can't fire during a later bigloop
+    because an earlier one used up most of the budget. Failures go
+    back as the same "Type: message" string the pool version recorded,
+    with the traceback printed to the log where somebody can read it.
+    """
+    _worker_initializer()
+    try:
+        outcome = ("ok", worker_fn(task))
+    except BaseException as exc:  # noqa: BLE001 -- report, never vanish
+        import traceback
+        traceback.print_exc()
+        outcome = ("error", "%s: %s" % (type(exc).__name__, exc))
+    result_queue.put(outcome)
+    result_queue.close()
+    result_queue.join_thread()
 
 
 def _run_batch(task_list, max_workers, repo_root, msa_fn, seed,
@@ -556,143 +608,157 @@ def _run_batch(task_list, max_workers, repo_root, msa_fn, seed,
     Returns ``(ok, failed)`` where ``ok`` maps bigloop -> result dict and
     ``failed`` maps bigloop -> human-readable error string.
 
+    Every bigloop gets a fresh worker process, and at most
+    ``max_workers`` of them run at once. That one choice is what makes
+    the timeouts honest at any worker count. The old process pool
+    reused workers, so its lifetime watchdog and its batch-level
+    absolute cap were both sized as if every task started at once;
+    forcing Baltimore to one worker then killed a healthy serial sweep
+    partway through, and the retry walked into the same wall. Now the
+    per-bigloop budget measures one bigloop from the moment its process
+    launches, the watchdog covers that same process and nothing after
+    it, and the batch backstop scales with the number of waves,
+    ceil(tasks / workers), so a serial sweep gets a serial sweep's
+    worth of time. When the workers cover the tasks -- Sioux Falls in
+    production -- there's one wave and every budget is what it was.
+
     Guarantees:
     * Per-bigloop failures (task exception, worker death/crash, timeout)
       are recorded, never raised: the batch always returns.
-    * A per-bigloop timeout kills stuck workers so one hung bigloop cannot
-      stall the batch. The budget is ``PER_BIGLOOP_TIMEOUT_S``, tightened
-      dynamically to 2x the median peer duration once >=3 bigloops finish
-      (a hung bigloop is then detected in ~2x normal time, not after the
-      full budget). ``BIGLOOP_TIMEOUT_S`` remains as an absolute backstop.
+    * A timed-out bigloop's worker tree gets killed on its own. Healthy
+      siblings keep running, where the pool version had to break the
+      whole pool and fail everything still pending.
+    * The dynamic timeout (2x the median peer duration, once >=3
+      bigloops finish, where the network enables it) works from true
+      task durations. It used to record time since batch submission,
+      which serially is a cumulative total, not a duration.
     * Sandboxes are left untouched on disk; the caller decides cleanup.
-    * The poll loop can never busy-spin (unconditional sleep while work
-      remains) and never waits forever.
     """
+    import math
+    import queue as _queue
+
     ok = {}
     failed = {}
     if not task_list:
         return ok, failed
+    max_workers = max(1, min(max_workers, len(task_list)))
+    per_bigloop, watchdog_s, one_wave_s, dynamic = _ACTIVE_TIMEOUTS
+    # Spawned workers re-import this module, so the watchdog budget
+    # travels by environment, not by parent globals.
+    os.environ['DTALITE_WORKER_WATCHDOG_S'] = str(watchdog_s)
+    waves = math.ceil(len(task_list) / max_workers)
+    batch_cap_s = waves * per_bigloop + (one_wave_s - per_bigloop)
 
-    futures = {}
-    submit_time = time.monotonic()
+    context = multiprocessing.get_context()
+    pending = list(task_list)
+    active = []  # dicts: task, proc, queue, started
     completed_durations = []
-    # Timestamp dir for per-task start times (Fix 6: measure timeout from
-    # actual task start, not batch submission, so queued tasks aren't
-    # killed prematurely)
-    import tempfile
-    ts_dir = tempfile.mkdtemp(prefix="bigloop_ts_")
-    for task in task_list:
-        task["_timestamp_dir"] = ts_dir
-    executor = concurrent.futures.ProcessPoolExecutor(
-        max_workers=max_workers,
-        initializer=_worker_initializer)
+    batch_started = time.monotonic()
+
+    def _budget():
+        if dynamic and len(completed_durations) >= 3:
+            median = sorted(completed_durations)[
+                len(completed_durations) // 2]
+            return min(per_bigloop,
+                       max(_DYNAMIC_TIMEOUT_FLOOR_S, 2.0 * median))
+        return per_bigloop
+
     try:
-        futures = {executor.submit(worker_fn, task): task
-                   for task in task_list}
-        pending = set(futures)
-        processed = set()
-        while pending:
-            # Poll with a short timeout so completion is detected promptly
-            # without busy-spinning.
-            done, still_pending = concurrent.futures.wait(
-                pending, timeout=5.0,
-                return_when=concurrent.futures.FIRST_COMPLETED)
+        while pending or active:
+            while pending and len(active) < max_workers:
+                task = pending.pop(0)
+                result_queue = context.Queue()
+                proc = context.Process(
+                    target=_task_process,
+                    args=(worker_fn, task, result_queue))
+                started = time.monotonic()
+                proc.start()
+                active.append({"task": task, "proc": proc,
+                               "queue": result_queue,
+                               "started": started})
+            time.sleep(0.5)
             now = time.monotonic()
-            for future in done:
-                if future in processed:
-                    continue
-                processed.add(future)
-                task = futures[future]
+            budget = _budget()
+            still_active = []
+            for record in active:
+                task, proc = record["task"], record["proc"]
                 bl = task["bigloop"]
+                outcome = None
                 try:
-                    result = future.result()
-                except Exception as exc:
-                    # Worker died (watchdog kill, crash) or the task raised.
-                    # BrokenProcessPoolError specifically means the worker
-                    # process went away unexpectedly.
-                    failed[bl] = "%s: %s" % (type(exc).__name__, exc)
-                else:
-                    ok[bl] = result
-                    completed_durations.append(now - submit_time)
-            pending = still_pending - processed
-
-            if pending:
-                # Per-task timeout (Fix 6): measure from actual task start,
-                # not batch submission. A task that hasn't started yet
-                # (still queued) gets the full budget from its start time.
-                # Read start timestamps written by workers on entry.
-                def _task_elapsed(task):
-                    bl = task["bigloop"]
-                    ts_file = os.path.join(ts_dir, f"started_{bl}.ts")
+                    outcome = record["queue"].get_nowait()
+                except _queue.Empty:
+                    pass
+                except Exception:
+                    outcome = None
+                if outcome is not None:
+                    proc.join(timeout=10)
+                    if proc.is_alive():
+                        # Result in hand but the process won't leave:
+                        # the observed teardown hang. The result counts,
+                        # the process doesn't get to hold the batch.
+                        _kill_worker_tree(proc)
+                    if outcome[0] == "ok":
+                        ok[bl] = outcome[1]
+                        completed_durations.append(now - record["started"])
+                    else:
+                        failed[bl] = outcome[1]
+                    continue
+                if not proc.is_alive():
+                    proc.join()
+                    # The worker may have put its outcome and exited
+                    # between the queue check above and is_alive();
+                    # one re-check now that it's known dead keeps a
+                    # finished bigloop from being recorded as a crash.
                     try:
-                        with open(ts_file, "r") as tf:
-                            start = float(tf.read().strip())
-                        return now - start
+                        outcome = record["queue"].get_nowait()
                     except Exception:
-                        # No timestamp yet = still queued; use 0 elapsed
-                        # so queued tasks are never timed out prematurely
-                        return 0.0
-
-                # Dynamic timeout: once peers establish the expected
-                # duration, a bigloop taking >2x the median is hung.
-                if len(completed_durations) >= 3:
-                    median = sorted(completed_durations)[
-                        len(completed_durations) // 2]
-                    dyn_timeout = max(1800.0, 2.0 * median)
-                else:
-                    dyn_timeout = float("inf")
-                timeout = min(_ACTIVE_TIMEOUTS[0],
-                              dyn_timeout,
-                              _ACTIVE_TIMEOUTS[2])
-                # Check each pending task against its own elapsed time
-                timed_out = []
-                for future in pending:
-                    task = futures[future]
-                    bl = task["bigloop"]
-                    if bl in ok or bl in failed:
+                        outcome = None
+                    if outcome is not None:
+                        if outcome[0] == "ok":
+                            ok[bl] = outcome[1]
+                            completed_durations.append(
+                                now - record["started"])
+                        else:
+                            failed[bl] = outcome[1]
                         continue
-                    task_elapsed = _task_elapsed(task)
-                    # Also enforce absolute batch timeout as backstop
-                    batch_elapsed = now - submit_time
-                    if task_elapsed > timeout or batch_elapsed > _ACTIVE_TIMEOUTS[2]:
-                        timed_out.append((future, bl, task_elapsed, timeout))
-                if timed_out:
-                    for future, bl, task_elapsed, timeout in timed_out:
-                        if bl not in ok and bl not in failed:
-                            failed[bl] = (
-                                "timed out after %.0fs (budget %.0fs); "
-                                "worker killed" % (task_elapsed, timeout))
-                    # Kill stuck workers now; do not wait for them. This
-                    # may break the pool, but every pending future has been
-                    # recorded as failed above and retries use a fresh
-                    # executor, so the breakage is contained.
-                    try:
-                        executor.shutdown(wait=False,
-                                          cancel_futures=True)
-                    except Exception:
-                        pass
-                    _kill_all_workers()
-                    pending = set()
-            if pending:
-                # Belt-and-suspenders: wait() already blocked up to 5s;
-                # this guarantees no busy-spin even if wait() returns early.
-                time.sleep(1.0)
+                    # No outcome and no process: the watchdog's
+                    # os._exit(2), a crash, or an external kill.
+                    failed[bl] = (
+                        "worker process died without a result "
+                        "(exit code %s) after %.0fs; watchdog kill or "
+                        "crash" % (proc.exitcode, now - record["started"]))
+                    continue
+                elapsed = now - record["started"]
+                if elapsed > budget:
+                    failed[bl] = (
+                        "timed out after %.0fs (budget %.0fs); "
+                        "worker killed" % (elapsed, budget))
+                    _kill_worker_tree(proc)
+                    continue
+                still_active.append(record)
+            active = still_active
+            if (pending or active) and now - batch_started > batch_cap_s:
+                # Backstop for the backstops. The per-task budget should
+                # have resolved everything by now -- the cap allows every
+                # wave its full budget plus margin -- so reaching it means
+                # the bookkeeping above is stuck, not that work is slow.
+                for record in active:
+                    bl = record["task"]["bigloop"]
+                    if bl not in ok and bl not in failed:
+                        failed[bl] = (
+                            "batch backstop: %.0fs elapsed over %d wave(s) "
+                            "(cap %.0fs); worker killed"
+                            % (now - batch_started, waves, batch_cap_s))
+                    _kill_worker_tree(record["proc"])
+                for task in pending:
+                    failed.setdefault(
+                        task["bigloop"],
+                        "batch backstop: never started within %.0fs "
+                        "(%d wave(s))" % (batch_cap_s, waves))
+                pending, active = [], []
     finally:
-        # Clean up timestamp dir
-        try:
-            import shutil
-            shutil.rmtree(ts_dir, ignore_errors=True)
-        except Exception:
-            pass
-        # Never block on stuck workers. Then aggressively kill anything
-        # still alive so no spinning orphans survive this batch.
-        try:
-            executor.shutdown(wait=False, cancel_futures=True)
-        except Exception:
-            pass
-        _kill_all_workers()
-        time.sleep(2.0)
-        _kill_all_workers()
+        for record in active:
+            _kill_worker_tree(record["proc"])
     return ok, failed
 
 
@@ -734,9 +800,9 @@ def run_parallel_msa(schedule, max_workers=None, repo_root=None,
     Failure handling (v3 -- fail granular, never catastrophic):
     * A bigloop that raises, whose worker dies, or that exceeds its time
       budget is marked failed; it never aborts the other bigloops.
-    * Failed bigloops are retried up to ``max_retries`` times with a fresh
-      worker pool (a fresh ``ProcessPoolExecutor`` per attempt, so a broken
-      pool can never poison the retry).
+    * Failed bigloops are retried up to ``max_retries`` times, each
+      attempt in its own fresh worker process, so a crashed or hung
+      worker can never poison the retry.
     * Each worker arms a watchdog thread (``WORKER_WATCHDOG_S``) that calls
       ``os._exit(2)`` if the worker is still alive after the budget. This
       converts ANY worker-side hang -- including the observed "20/20 done
@@ -752,7 +818,7 @@ def run_parallel_msa(schedule, max_workers=None, repo_root=None,
     """
     global _ACTIVE_TIMEOUTS
     _ACTIVE_TIMEOUTS = _timeouts_for_network(network)
-    os.environ['DTALITE_WORKER_WATCHDOG_S'] = str(int(_ACTIVE_TIMEOUTS[1]))
+    os.environ['DTALITE_WORKER_WATCHDOG_S'] = str(_ACTIVE_TIMEOUTS[1])
     repo_root = os.path.abspath(repo_root or os.getcwd())
     if not schedule:
         return SweepResults()

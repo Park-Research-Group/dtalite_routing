@@ -54,6 +54,8 @@ import os
 import subprocess
 import sys
 
+import resource_profiler
+
 ENGINES = ("pysim", "dtalite")
 ENV_VAR = "DTALITE_ENGINE"
 DEFAULT_ENGINE = "dtalite"
@@ -115,7 +117,7 @@ def pysim_env():
     return env
 
 
-def run_pysim(data_dir, timeout, label, stdout=None):
+def run_pysim(data_dir, timeout, label, stdout=None, iteration=None):
     """Run one PySim load over ``data_dir`` and fail loud on any problem.
 
     ``timeout`` is the per-call budget in seconds (the same value the
@@ -133,14 +135,16 @@ def run_pysim(data_dir, timeout, label, stdout=None):
     t0 = time.time()
     try:
         if stdout is None:
-            proc = subprocess.run(
-                cmd, cwd=os.path.abspath(data_dir),
+            proc = resource_profiler.run_subprocess(
+                cmd, phase="dtalite_pysim", iteration=iteration,
+                cwd=os.path.abspath(data_dir),
                 stdin=subprocess.DEVNULL, timeout=timeout,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, env=pysim_env())
         else:
-            proc = subprocess.run(
-                cmd, cwd=os.path.abspath(data_dir),
+            proc = resource_profiler.run_subprocess(
+                cmd, phase="dtalite_pysim", iteration=iteration,
+                cwd=os.path.abspath(data_dir),
                 stdin=subprocess.DEVNULL, timeout=timeout,
                 stdout=stdout, stderr=subprocess.STDOUT,
                 env=pysim_env())

@@ -79,6 +79,7 @@ import csv
 import netconfig
 
 import engine as _engine_mod
+import resource_profiler
 import os
 import shutil
 import subprocess
@@ -108,6 +109,25 @@ AGENT_INPUT = "input_agent.csv"
 STALE_OUTPUTS = ("output_agent.csv", "output_link.csv",
                  "output_LinkTDMOE.csv", "Each iteration.csv",
                  "output_LinkMOE.csv")
+
+
+def _call_timeout_default(baltimore, siouxfalls_s):
+    """Per-call DTALite budget when --timeout wasn't given.
+
+    Baltimore matches progress.dtalite_timeout at 2 h -- the same call
+    shouldn't get a different budget depending on which script makes it
+    -- and DTALITE_CALL_TIMEOUT_S overrides both. Sioux Falls keeps
+    this script's own long-standing default.
+    """
+    raw = os.environ.get("DTALITE_CALL_TIMEOUT_S")
+    if raw:
+        try:
+            override = float(raw)
+        except ValueError:
+            override = 0.0
+        if override > 0:
+            return override
+    return 7200 if baltimore else siouxfalls_s
 
 
 class ReactionError(Exception):
@@ -541,6 +561,31 @@ def read_link_times(data_dir, guidance_csv=None):
     return tt, path
 
 
+def _stream_csv(path):
+    """(header, row iterator) for a CSV with at least one data row.
+
+    The first data row is read before the caller checks the header, so
+    an empty file still fails with "no data rows" rather than a column
+    complaint, exactly as the old list(csv.reader(f)) version did.  The
+    caller closes the file by exhausting or closing the iterator's
+    file; simplest is to use this inside a with block on the returned
+    handle.
+    """
+    fh = open(path, "r", newline="")
+    reader = csv.reader(fh)
+    header = next(reader, None)
+    first = next(reader, None) if header is not None else None
+    if first is None:
+        fh.close()
+        fail("no data rows in %s" % path)
+
+    def rows():
+        yield first
+        yield from reader
+
+    return fh, header, rows()
+
+
 def read_agent_observations(data_dir, od_routes):
     """Experienced travel times from the GUIDANCE run's output_agent.csv.
 
@@ -563,94 +608,94 @@ def read_agent_observations(data_dir, od_routes):
     for od_idx, routes in od_routes.items():
         for r, nodes in routes.items():
             path_lookup[normalize_path(nodes)] = (od_idx, r)
-    with open(path, "r", newline="") as f:
-        rows = list(csv.reader(f))
-    if len(rows) < 2:
-        fail("no data rows in %s" % path)
-    names = [h.strip() for h in rows[0]]
-    for col in ("departure_time_in_min", "travel_time_in_min",
-                "path_node_sequence", "agent_id"):
-        if col not in names:
-            fail("column '%s' missing from %s" % (col, path))
-    i_dep = names.index("departure_time_in_min")
-    i_tt = names.index("travel_time_in_min")
-    i_path = names.index("path_node_sequence")
-    i_aid = names.index("agent_id")
-    buckets = {}
-    n_rows = 0
-    n_unmatched = 0
-    n_background = 0
-    n_oow = 0
-    n_short = 0
-    oow_examples = []
-    for row in rows[1:]:
-        if max(i_dep, i_tt, i_path, i_aid) >= len(row):
-            # Warn and skip (same pattern as the out-of-window
-            # handling below): a single malformed row should not kill
-            # a run after the DTALite phase. Fail only if the share
-            # is large enough to signal a systematic problem.
-            n_short += 1
-            continue
-        if is_background_agent(row[i_aid]):
-            # Frozen background: its experienced times do not
-            # feed the tournament's observed buckets, and warmup
-            # departures (960-1019) are outside the 1020-1079
-            # information window by design.
-            n_background += 1
-            continue
-        try:
-            dep = float(row[i_dep].strip())
-            tt = float(row[i_tt].strip())
-        except (TypeError, ValueError):
-            fail("non-numeric departure/travel time in %s" % path)
-        if not (np.isfinite(dep) and np.isfinite(tt)):
-            fail("non-finite departure/travel time in %s" % path)
-        ts = int(np.floor(dep))
-        win_lo = netconfig.TIME_START
-        win_hi = win_lo + netconfig.N_PERIODS - 1
-        if ts < win_lo or ts > win_hi:
-            # Warn and skip (do not fail): a few out-of-window agents
-            # (e.g. a departure DTALite rounded up to the window's
-            # exclusive upper bound) should not kill a run after the
-            # DTALite phase. Their observations are excluded and the
-            # run continues. Only fail if the share is large enough
-            # to signal a systematic problem (wrong departure window
-            # or agent file), not a boundary artifact.
-            n_oow += 1
-            if len(oow_examples) < 5:
-                oow_examples.append(dep)
-            continue
-        nodes = parse_nodes(row[i_path])
-        key = path_lookup.get(normalize_path(nodes)) if nodes else None
-        if key is None:
-            n_unmatched += 1
-            continue
-        buckets.setdefault((key[0], key[1], ts), []).append(tt)
-        n_rows += 1
-    if n_short:
-        n_seen = n_rows + n_unmatched + n_oow + n_short
-        print("WARNING: %d short row(s) skipped in %s (fewer fields "
-              "than the header); their observations are excluded, the "
-              "run continues" % (n_short, path))
-        if n_short > max(100, 0.01 * n_seen):
-            fail("%d short row(s) (%.1f%%) in %s; that is too many to "
-                 "be a DTALite quirk, so the run stops here"
-                 % (n_short, 100.0 * n_short / max(1, n_seen), path))
-    if n_oow:
-        n_seen = n_rows + n_unmatched + n_oow + n_short
-        print("WARNING: %d agent(s) skipped: departure outside the "
-              "%d-%d window (e.g. %s); their observations are excluded, "
-              "the run continues"
-              % (n_oow, win_lo, win_hi,
-                 ", ".join("%.2f" % d for d in oow_examples)))
-        if n_oow > max(100, 0.01 * n_seen):
-            fail("%d agent(s) (%.1f%%) outside the %d-%d window in %s; "
-                 "that is too many to be a boundary artifact, so the "
-                 "run stops here"
-                 % (n_oow, 100.0 * n_oow / max(1, n_seen),
-                    win_lo, win_hi, path))
-    if not buckets:
-        fail("no usable agent observations in %s" % path)
+    # Streamed: output_agent.csv is gigabytes at Baltimore scale, and
+    # the buckets below are all this function keeps.
+    _fh, _header, _rows = _stream_csv(path)
+    with _fh:
+        names = [h.strip() for h in _header]
+        for col in ("departure_time_in_min", "travel_time_in_min",
+                    "path_node_sequence", "agent_id"):
+            if col not in names:
+                fail("column '%s' missing from %s" % (col, path))
+        i_dep = names.index("departure_time_in_min")
+        i_tt = names.index("travel_time_in_min")
+        i_path = names.index("path_node_sequence")
+        i_aid = names.index("agent_id")
+        buckets = {}
+        n_rows = 0
+        n_unmatched = 0
+        n_background = 0
+        n_oow = 0
+        n_short = 0
+        oow_examples = []
+        for row in _rows:
+            if max(i_dep, i_tt, i_path, i_aid) >= len(row):
+                # Warn and skip (same pattern as the out-of-window
+                # handling below): a single malformed row should not kill
+                # a run after the DTALite phase. Fail only if the share
+                # is large enough to signal a systematic problem.
+                n_short += 1
+                continue
+            if is_background_agent(row[i_aid]):
+                # Frozen background: its experienced times do not
+                # feed the tournament's observed buckets, and warmup
+                # departures (960-1019) are outside the 1020-1079
+                # information window by design.
+                n_background += 1
+                continue
+            try:
+                dep = float(row[i_dep].strip())
+                tt = float(row[i_tt].strip())
+            except (TypeError, ValueError):
+                fail("non-numeric departure/travel time in %s" % path)
+            if not (np.isfinite(dep) and np.isfinite(tt)):
+                fail("non-finite departure/travel time in %s" % path)
+            ts = int(np.floor(dep))
+            win_lo = netconfig.TIME_START
+            win_hi = win_lo + netconfig.N_PERIODS - 1
+            if ts < win_lo or ts > win_hi:
+                # Warn and skip (do not fail): a few out-of-window agents
+                # (e.g. a departure DTALite rounded up to the window's
+                # exclusive upper bound) should not kill a run after the
+                # DTALite phase. Their observations are excluded and the
+                # run continues. Only fail if the share is large enough
+                # to signal a systematic problem (wrong departure window
+                # or agent file), not a boundary artifact.
+                n_oow += 1
+                if len(oow_examples) < 5:
+                    oow_examples.append(dep)
+                continue
+            nodes = parse_nodes(row[i_path])
+            key = path_lookup.get(normalize_path(nodes)) if nodes else None
+            if key is None:
+                n_unmatched += 1
+                continue
+            buckets.setdefault((key[0], key[1], ts), []).append(tt)
+            n_rows += 1
+        if n_short:
+            n_seen = n_rows + n_unmatched + n_oow + n_short
+            print("WARNING: %d short row(s) skipped in %s (fewer fields "
+                  "than the header); their observations are excluded, the "
+                  "run continues" % (n_short, path))
+            if n_short > max(100, 0.01 * n_seen):
+                fail("%d short row(s) (%.1f%%) in %s; that is too many to "
+                     "be a DTALite quirk, so the run stops here"
+                     % (n_short, 100.0 * n_short / max(1, n_seen), path))
+        if n_oow:
+            n_seen = n_rows + n_unmatched + n_oow + n_short
+            print("WARNING: %d agent(s) skipped: departure outside the "
+                  "%d-%d window (e.g. %s); their observations are excluded, "
+                  "the run continues"
+                  % (n_oow, win_lo, win_hi,
+                     ", ".join("%.2f" % d for d in oow_examples)))
+            if n_oow > max(100, 0.01 * n_seen):
+                fail("%d agent(s) (%.1f%%) outside the %d-%d window in %s; "
+                     "that is too many to be a boundary artifact, so the "
+                     "run stops here"
+                     % (n_oow, 100.0 * n_oow / max(1, n_seen),
+                        win_lo, win_hi, path))
+        if not buckets:
+            fail("no usable agent observations in %s" % path)
     observed = {k: (float(np.mean(v)), float(np.max(v)))
                 for k, v in buckets.items()}
     return observed, n_rows, n_unmatched, n_background
@@ -702,43 +747,41 @@ def read_agent_template(data_dir):
     path = os.path.join(data_dir, AGENT_TEMPLATE)
     if not os.path.isfile(path):
         fail("agent template not found: %s" % path)
-    with open(path, "r", newline="") as f:
-        rows = list(csv.reader(f))
-    if len(rows) < 2:
-        fail("no data rows in %s" % path)
-    names = [h.strip() for h in rows[0]]
-    for col in ("agent_id", "from_origin_node_id", "to_destination_node_id",
-                "departure_time_in_min", "path_node_sequence"):
-        if col not in names:
-            fail("column '%s' missing from %s" % (col, path))
-    if netconfig.is_baltimore():
-        i_from = names.index("from_zone_id")
-        i_to = names.index("to_zone_id")
-    else:
-        i_from = names.index("from_origin_node_id")
-        i_to = names.index("to_destination_node_id")
-        if (i_from, i_to) != (4, 5):
-            fail("OD columns of %s are at positions %d,%d, not v9's 4,5"
-                 % (path, i_from, i_to))
-    id_col = names.index("agent_id")
-    dep_col = names.index("departure_time_in_min")
-    path_col = names.index("path_node_sequence")
-    ods, template_paths, departures = {}, {}, {}
-    for row in rows[1:]:
-        try:
-            aid = int(float(row[id_col].strip()))
-            o = int(float(row[i_from].strip()))
-            d = int(float(row[i_to].strip()))
-            dep = float(row[dep_col].strip())
-        except (IndexError, TypeError, ValueError):
-            fail("bad agent/OD/departure row in %s" % path)
-        if not np.isfinite(dep):
-            fail("non-finite departure time for agent %d in %s" % (aid, path))
-        if aid in ods:
-            fail("duplicate agent_id %d in %s" % (aid, path))
-        ods[aid] = (o, d)
-        departures[aid] = dep
-        template_paths[aid] = row[path_col] if path_col < len(row) else ""
+    _fh, _header, _rows = _stream_csv(path)
+    with _fh:
+        names = [h.strip() for h in _header]
+        for col in ("agent_id", "from_origin_node_id", "to_destination_node_id",
+                    "departure_time_in_min", "path_node_sequence"):
+            if col not in names:
+                fail("column '%s' missing from %s" % (col, path))
+        if netconfig.is_baltimore():
+            i_from = names.index("from_zone_id")
+            i_to = names.index("to_zone_id")
+        else:
+            i_from = names.index("from_origin_node_id")
+            i_to = names.index("to_destination_node_id")
+            if (i_from, i_to) != (4, 5):
+                fail("OD columns of %s are at positions %d,%d, not v9's 4,5"
+                     % (path, i_from, i_to))
+        id_col = names.index("agent_id")
+        dep_col = names.index("departure_time_in_min")
+        path_col = names.index("path_node_sequence")
+        ods, template_paths, departures = {}, {}, {}
+        for row in _rows:
+            try:
+                aid = int(float(row[id_col].strip()))
+                o = int(float(row[i_from].strip()))
+                d = int(float(row[i_to].strip()))
+                dep = float(row[dep_col].strip())
+            except (IndexError, TypeError, ValueError):
+                fail("bad agent/OD/departure row in %s" % path)
+            if not np.isfinite(dep):
+                fail("non-finite departure time for agent %d in %s" % (aid, path))
+            if aid in ods:
+                fail("duplicate agent_id %d in %s" % (aid, path))
+            ods[aid] = (o, d)
+            departures[aid] = dep
+            template_paths[aid] = row[path_col] if path_col < len(row) else ""
     if not ods:
         fail("no agents in %s" % path)
     return ods, template_paths, departures, path
@@ -897,37 +940,58 @@ def write_input_agent(template_path, out_path, actual):
     actual maps agent_id -> node tuple. Fails fast if any template agent
     has no actual path.
     """
-    with open(template_path, "r", newline="") as f:
-        rows = list(csv.reader(f))
-    if not rows:
-        fail("empty demand template: %s" % template_path)
-    header = rows[0]
-    names = [h.strip() for h in header]
-    if "agent_id" not in names:
-        fail("column 'agent_id' not found in %s" % template_path)
-    if "path_node_sequence" not in names:
-        fail("column 'path_node_sequence' not found in %s" % template_path)
-    id_col = names.index("agent_id")
-    path_col = names.index("path_node_sequence")
-    width = len(header)
-
-    out_rows = []
-    for row in rows[1:]:
-        if len(row) < width:
-            row = row + [""] * (width - len(row))
-        try:
-            aid = int(float(row[id_col].strip()))
-        except (TypeError, ValueError):
-            fail("bad agent_id %r in %s" % (row[id_col], template_path))
-        if aid not in actual:
-            fail("no actual route for agent_id %d" % aid)
-        row[path_col] = normalize_path(actual[aid])
-        out_rows.append(row[:width])
-
-    with open(out_path, "w", newline="") as f:
-        writer = csv.writer(f, lineterminator="\r\n")
-        writer.writerow(header)
-        writer.writerows(out_rows)
+    # Streamed through a temporary file in the output directory.  The
+    # old version held the whole template and then the whole output as
+    # lists of strings, which is two copies of a file that runs to
+    # gigabytes.  Writing to a temporary file also keeps the old
+    # failure behaviour, where every agent was checked before the
+    # output was touched: a missing route still leaves any existing
+    # input_agent.csv exactly as it was.
+    import tempfile
+    tmp_path = None
+    try:
+        with open(template_path, "r", newline="") as f:
+            reader = csv.reader(f)
+            header = next(reader, None)
+            if header is None:
+                fail("empty demand template: %s" % template_path)
+            names = [h.strip() for h in header]
+            if "agent_id" not in names:
+                fail("column 'agent_id' not found in %s" % template_path)
+            if "path_node_sequence" not in names:
+                fail("column 'path_node_sequence' not found in %s"
+                     % template_path)
+            id_col = names.index("agent_id")
+            path_col = names.index("path_node_sequence")
+            width = len(header)
+            folder = os.path.dirname(os.path.abspath(out_path))
+            os.makedirs(folder, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                    "w", newline="", dir=folder, prefix=".input-agent-",
+                    suffix=".csv", delete=False) as out:
+                tmp_path = out.name
+                writer = csv.writer(out, lineterminator="\r\n")
+                writer.writerow(header)
+                for row in reader:
+                    if len(row) < width:
+                        row = row + [""] * (width - len(row))
+                    try:
+                        aid = int(float(row[id_col].strip()))
+                    except (TypeError, ValueError):
+                        fail("bad agent_id %r in %s"
+                             % (row[id_col], template_path))
+                    if aid not in actual:
+                        fail("no actual route for agent_id %d" % aid)
+                    row[path_col] = normalize_path(actual[aid])
+                    writer.writerow(row[:width])
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def dtalite_command(data_dir, exe_override):
@@ -981,8 +1045,10 @@ def run_dtalite(data_dir, exe_override, timeout, engine=None):
     print("running DTALite (%s) ..." % " ".join(cmd))
     t0 = time.time()
     try:
-        proc = subprocess.run(cmd, cwd=data_dir, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=timeout)
+        proc = resource_profiler.run_subprocess(
+            cmd, phase="dtalite_reaction", cwd=data_dir,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=timeout)
     except subprocess.TimeoutExpired:
         fail("DTALite timed out after %d s" % timeout)
     except OSError as exc:
@@ -1010,13 +1076,23 @@ def vehicle_hours(data_dir):
     path = os.path.join(data_dir, AGENT_OUTPUT)
     if not os.path.isfile(path):
         fail("%s not found after DTALite run" % path)
-    with open(path, "r", newline="") as f:
-        rows = list(csv.reader(f))
-    if len(rows) < 2:
-        fail("no data rows in %s" % path)
-    width = len(rows[0])
-    data = []
-    for row in rows[1:]:
+    # Only the agent id and the travel time are read here, so only those
+    # two columns get kept.  The ragged-row alignment is the old one,
+    # applied to the two cells that survive it, and the sums still go
+    # through pandas on the same strings in the same order.
+    _fh, _header, _rows = _stream_csv(path)
+    _names = [c.strip() for c in _header]
+    if "travel_time_in_min" not in _names:
+        _fh.close()
+        fail("column 'travel_time_in_min' missing from %s" % path)
+    if "agent_id" not in _names:
+        _fh.close()
+        fail("column 'agent_id' missing from %s" % path)
+    width = len(_header)
+    _i_aid = _names.index("agent_id")
+    _i_tt = _names.index("travel_time_in_min")
+    _aids_raw, _tt_raw = [], []
+    for row in _rows:
         row = list(row)
         while len(row) > width and row[-1].strip() == "":
             row.pop()
@@ -1024,15 +1100,11 @@ def vehicle_hours(data_dir):
             row = row[:width]
         while len(row) < width:
             row.append("")
-        data.append(row)
-    df = pd.DataFrame(data, columns=[c.strip() for c in rows[0]])
-    if "travel_time_in_min" not in df.columns:
-        fail("column 'travel_time_in_min' missing from %s" % path)
-    if "agent_id" not in df.columns:
-        fail("column 'agent_id' missing from %s" % path)
-    # Frozen background (v1.2): vehicle-hours count internal
-    # agents only; warmup/EE completions are reported
-    # separately (Halbert's n_wu_c / n_ee_c / n_int_c).
+        _aids_raw.append(row[_i_aid])
+        _tt_raw.append(row[_i_tt])
+    _fh.close()
+    df = pd.DataFrame({"agent_id": _aids_raw,
+                       "travel_time_in_min": _tt_raw})
     _aids = pd.to_numeric(df["agent_id"], errors="coerce")
     n_int_c, n_ee_c, n_wu_c = count_agent_bands(_aids.dropna())
     internal = _aids < BACKGROUND_ID_MIN
@@ -1083,8 +1155,9 @@ def parse_args(argv):
                    help="simulation engine: pysim (default) or dtalite")
     p.add_argument("--timeout", type=int, default=None,
                    help="seconds to wait for DTALite (default: 3600 Sioux "
-                        "Falls, 5400 Baltimore -- a Baltimore call runs "
-                        "~33 min; 3600 s would cut a slow iteration short)")
+                        "Falls, 7200 Baltimore, or DTALITE_CALL_TIMEOUT_S -- "
+                        "a 700k-agent Baltimore iteration ran ~58 min with "
+                        "emissions on, so the old caps had no margin)")
     p.add_argument("--standardize", dest="standardize", action="store_true",
                    default=True,
                    help="standardize dataset-28 tournament diffs with "
@@ -1118,7 +1191,7 @@ def main(argv=None):
     import netconfig as _nc
     _nc.configure(args.network)
     if args.timeout is None:
-        args.timeout = 5400 if _nc.is_baltimore() else 3600
+        args.timeout = _call_timeout_default(_nc.is_baltimore(), 3600)
     xlsx = os.path.join(data_dir, NETWORK_XLSX)
     print("loading network, users, weights ...")
     if _nc.is_baltimore():
@@ -1135,6 +1208,8 @@ def main(argv=None):
     routelocation, od_routes = (read_choice_set_baltimore(data_dir)
                                  if _nc.is_baltimore()
                                  else read_choice_set(data_dir))
+    resource_profiler.snapshot("choice_set_loaded",
+                               duration_s=time.time() - t_start)
     print("loading link travel times ...")
     # From the GUIDANCE run's outputs: read before the reaction run
     # overwrites the DTALite output files. v1.1: for Baltimore RT
@@ -1181,6 +1256,15 @@ def main(argv=None):
                      "cols J:O); predict phase used estimated cols A:F")
 
     cache = AttributeCache(link_info, link_tt, observed)
+    resource_profiler.snapshot("reaction_inputs_loaded",
+                               duration_s=time.time() - t_start)
+    _reaction_t0 = time.time()
+    # First routelocation row per zone pair, which is all the tournament
+    # ever took from its per-agent np.where scan of the whole table.
+    _first_row_for_od = {}
+    for _r in range(routelocation.shape[0]):
+        _first_row_for_od.setdefault(
+            (routelocation[_r, 0], routelocation[_r, 1]), _r)
 
     actual = {}          # agent_id -> chosen node tuple
     n_tournament = 0
@@ -1208,11 +1292,10 @@ def main(argv=None):
         wrow = realweights[pref - 1, :5]
         dataset2 = pref >= DATASET2_CUTOFF
         o, d = agent_ods[aid]
-        matches = np.where((routelocation[:, 0] == o)
-                           & (routelocation[:, 1] == d))[0]
+        _match = _first_row_for_od.get((o, d))
         routes = None
-        if len(matches):
-            f = int(routelocation[matches[0], 4])
+        if _match is not None:
+            f = int(routelocation[_match, 4])
             routes = od_routes.get(f)
         if not routes:
             # No choice-set routes for this OD: the agent keeps the guided
@@ -1272,6 +1355,9 @@ def main(argv=None):
     log_lines.append("background frozen      : %d agents (kept template path)"
                      % n_background)
 
+    resource_profiler.snapshot("reaction_tournament",
+                               duration_s=time.time() - _reaction_t0,
+                               tournament_agents=n_tournament)
     print("writing %s ..." % AGENT_INPUT)
     write_input_agent(template_path,
                       os.path.join(data_dir, AGENT_INPUT), actual)
@@ -1311,6 +1397,8 @@ def main(argv=None):
     with open(summary_path, "w", newline="") as f:
         f.write("\r\n".join(lines) + "\r\n")
 
+    resource_profiler.snapshot("reaction_end",
+                               duration_s=time.time() - t_start)
     print("")
     print("\n".join(lines))
     print("wrote %s" % actual_csv)

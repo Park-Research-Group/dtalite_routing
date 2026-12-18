@@ -7,8 +7,8 @@ replacement only: every other line, including comments, section headers,
 spacing, and line endings, is preserved byte-for-byte.
 
 Used by:
-  - wholerunner.py setup_sandbox(): Baltimore overrides -- emissions ON
-    (output_emission_data=1) and, for above-pool Test 3 levels, the
+  - wholerunner.py setup_sandbox(): Baltimore overrides -- emissions off
+    unless --emissions asked for them (output_emission_data) and, for above-pool Test 3 levels, the
     demand scaling factor (demand_capcaity_scaling_factor -- DTALite's
     own misspelled key name).
   - scenarios_realtime.py: the TDMOE split -- 1-min (sigma) aggregation

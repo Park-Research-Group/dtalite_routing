@@ -109,6 +109,8 @@ import netconfig
 import dta_settings
 
 import engine as _engine_mod
+import resource_profiler
+import time
 import numpy as np
 import pandas as pd
 import openpyxl
@@ -120,6 +122,30 @@ TARGET_VEHICLE_HOURS = {1: 26983.1, 10: 28039.6}
 TARGET_N_AGENTS = 54045
 
 DTALITE_TIMEOUT_S = 5400
+
+
+def _call_timeout_default():
+    """Per-call DTALite budget: Baltimore 2 h, Sioux Falls as it was.
+
+    DTALITE_CALL_TIMEOUT_S overrides both. Baltimore matches
+    progress.dtalite_timeout, because the same call shouldn't get a
+    different budget depending on which script makes it, and a
+    700k-agent iteration has already run about 58 minutes end to end.
+    """
+    raw = os.environ.get("DTALITE_CALL_TIMEOUT_S")
+    if raw:
+        try:
+            override = float(raw)
+        except ValueError:
+            override = 0.0
+        if override > 0:
+            return override
+    try:
+        if netconfig.is_baltimore():
+            return 7200
+    except Exception:
+        pass
+    return DTALITE_TIMEOUT_S
 
 
 class ScenarioError(RuntimeError):
@@ -463,7 +489,7 @@ def read_choice_set(mat_path):
 # DTALite
 # ---------------------------------------------------------------------------
 
-def run_dtalite(data_dir, timeout=DTALITE_TIMEOUT_S, engine=None):
+def run_dtalite(data_dir, timeout=None, engine=None, iteration=None):
     """Run DTALite once; fail fast with a clean error on any failure.
 
     The executable is verified BEFORE any stale output_* files are deleted,
@@ -471,6 +497,8 @@ def run_dtalite(data_dir, timeout=DTALITE_TIMEOUT_S, engine=None):
     exit non-zero fall through to the next one (e.g. a non-zero wine exit
     does not preclude trying the native binary).
     """
+    if timeout is None:
+        timeout = _call_timeout_default()
     _engine = _engine_mod.resolve(engine)
     if _engine == "pysim":
         # Verify the PySim runner exists BEFORE deleting stale outputs,
@@ -516,8 +544,8 @@ def run_dtalite(data_dir, timeout=DTALITE_TIMEOUT_S, engine=None):
     last_error = None
     for cmd in commands:
         try:
-            proc = subprocess.run(
-                cmd,
+            proc = resource_profiler.run_subprocess(
+                cmd, phase="dtalite_realtime", iteration=iteration,
                 cwd=data_dir,
                 timeout=timeout,
                 stdout=subprocess.PIPE,
@@ -1002,6 +1030,7 @@ def main(argv=None):
             os.path.join(data_dir, "choice set no overlap try.mat")
         )
     print("choice set: %d ODs" % len(od_routes))
+    resource_profiler.snapshot("choice_set_loaded", iteration=sigma)
 
     agents = template_df.sort_values("_departure").reset_index(drop=True)
     # Left-closed/right-open binning; MATLAB phases are left-open/right-closed,
@@ -1050,7 +1079,7 @@ def main(argv=None):
             {a: p[0] for a, p in ff_paths.items()},
         )
         print("step 1: running DTALite ...")
-        run_dtalite(data_dir, engine=args.engine)
+        run_dtalite(data_dir, engine=args.engine, iteration=1)
 
         tdmoe_path = os.path.join(data_dir, "output_LinkTDMOE.csv")
         if netconfig.is_baltimore():
@@ -1134,7 +1163,7 @@ def main(argv=None):
         {a: p[0] for a, p in rt_paths.items()},
     )
     print("step 2: running DTALite ...")
-    run_dtalite(data_dir, engine=args.engine)
+    run_dtalite(data_dir, engine=args.engine, iteration=2)
 
     # Test 6 (Future Traffic Conditions Estimation): save the Step 2 link
     # volumes as the "predicted" file.  This run simulated the real-time

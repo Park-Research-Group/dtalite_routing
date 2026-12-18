@@ -86,8 +86,13 @@ optional on its own, at least one must yield tasks):
       internal, warmup, ei_ie, or ei_ie_warmup. internal/warmup rows
       carry both trip ends as lon/lat (node ids blank, oz != dz);
       ei_ie/ei_ie_warmup rows carry the distribution row's zone and
-      node ids (crossing node on the external end, centroid on the
-      internal end) with lon/lat only on the internal end. weight
+      node ids, where the external zone is a pseudo zone from
+      ei_ie_gateways.py. Gateway rows (tiers 2/3) carry lon/lat only
+      on the internal end, because the gateway node is the external
+      end. Tier-1 rows carry both ends, and this builder snaps and
+      clusters the external end exactly like an internal trip end:
+      same direction-aware snap, same connectors per zone, same
+      connector-pair cap per zone pair. weight
       sums per pair to the leg count. Samples are matched to
       distribution pairs by (oz, dz, from_node, to_node) identity
       across categories, because the rebuild folds EI/IE rows into
@@ -154,15 +159,20 @@ Outputs:
   audit/choice_set_zero_pairs.csv every requested pair with no path
   audit/centroid_substitutions.csv every centroid connector repair
 
-Zone-key collisions: if two categories (or two crossings) share one
-(oz, dz) key -- EE/EI/IE crossing zones are ordinary zone ids, so
-this happens -- their paths union into one entry, internal/EI/IE/
-intrazonal/warmup first and EE last, matching the old merge order.
-An agent sampled from a collided entry can then start at either
-end's node. The coverage report lists every collided key so the
-coordinator can see the size of that effect; giving crossings
-distinct pseudo-zone ids would avoid it, but only if DTALite accepts
-zone ids outside input_zone.csv, which is untested.
+Zone-key collisions: EI/IE doesn't have them any more. Gateways and
+snapped external zones carry their own pseudo zone ids, allocated
+above every id in input_zone.csv and then written into the output
+copy of that file by the coordinator. That last step is the whole
+trick, because the engine silently skips an agent whose zone isn't
+defined there; a defined zone with real endpoint nodes needs
+nothing else. So an EI/IE zone pair can't collide with an internal
+or EE zone pair, and two gateways can't union into one entry. Peak
+and warmup still share a key when they share a zone pair, by design,
+EE doesn't enter the merged file at all now. Its crossing zones
+are ordinary zone ids, so the old union put highway-stub paths
+under internal zone pairs; EE agents have always read the separate
+ee_choice_sets.pkl, and downstream loaders treat them as frozen
+background by id band.
 
 Usage:
   python build_choice_sets.py --root baltimore_files
@@ -314,12 +324,27 @@ def load_links(path):
 
     adj: {from_node: [(to_node, base_cost, link_id), ...]} with
     base_cost = length / speed in hours. Unusable rows are skipped
-    and counted by reason, as in build_ee_choice_sets.py.
+    and counted by reason. The filter also matches the engine's
+    reader (mode and type codes, zero lanes/capacity/speed limit),
+    because a choice-set path over a link the engine doesn't load
+    is a path no agent can drive. Duplicate directed links keep
+    the first row, the pipeline's standing rule.
     """
+    link_type_codes = {}
+    type_path = os.path.join(os.path.dirname(os.path.abspath(path)),
+                             "input_link_type.csv")
+    if os.path.isfile(type_path):
+        with open(type_path, newline="", encoding="utf-8-sig") as fh:
+            for r in csv.DictReader(fh):
+                if _i(r.get("link_type")) is not None:
+                    link_type_codes[_i(r.get("link_type"))] = (
+                        r.get("type_code") or "a").strip()
+    seen_pairs = set()
     adj = defaultdict(list)
     link_cost = {}
     stats = {"rows": 0, "skipped": 0, "bad_id_or_nodes": 0,
-             "bad_length": 0, "bad_cost": 0}
+             "bad_length": 0, "bad_cost": 0, "engine_skipped": 0,
+             "duplicates": 0}
     with open(path, "r", newline="", encoding="utf-8-sig") as fh:
         rows = csv.reader(fh)
         header = next(rows, None)
@@ -333,6 +358,12 @@ def load_links(path):
         i_length = index["length"]
         i_speed = index.get("free_speed")
         i_ltype = index.get("link_type_name")
+        i_mode = index.get("mode_code")
+        i_type = index.get("link_type")
+        i_lanes = index.get("number_of_lanes")
+        i_cap = index.get("lane_capacity_in_vhc_per_hour")
+        i_limit = index.get("speed_limit")
+        i_dir = index.get("direction")
         for row in rows:
             if not row:
                 continue    # DictReader skips blank rows
@@ -349,6 +380,21 @@ def load_links(path):
                 stats["skipped"] += 1
                 stats["bad_length"] += 1
                 continue
+            mode = str(_cell(row, i_mode) or "").strip().lower()
+            code = link_type_codes.get(_i(_cell(row, i_type)), "a")
+            lanes = _f(_cell(row, i_lanes))
+            lane_cap = _f(_cell(row, i_cap))
+            limit = _f(_cell(row, i_limit))
+            if (mode in ("w", "t", "b", "n") or "n" in code
+                    or "b" in code
+                    or (i_lanes is not None and not (lanes and lanes > 0))
+                    or (i_cap is not None
+                        and not (lane_cap and lane_cap >= 1))
+                    or (i_limit is not None
+                        and not (limit and limit >= 1))):
+                stats["skipped"] += 1
+                stats["engine_skipped"] += 1
+                continue
             speed = _f(_cell(row, i_speed))
             if speed is None or speed <= 0:
                 ltype = str(_cell(row, i_ltype) or "").strip().lower()
@@ -358,8 +404,16 @@ def load_links(path):
                 stats["skipped"] += 1
                 stats["bad_cost"] += 1
                 continue
-            adj[u].append((v, cost, lid))
-            link_cost[lid] = cost
+            direction = _i(_cell(row, i_dir))
+            pairs = ([(u, v), (v, u)] if direction == 0
+                     else [(v, u)] if direction == -1 else [(u, v)])
+            for a, b in pairs:
+                if (a, b) in seen_pairs:
+                    stats["duplicates"] += 1
+                    continue
+                seen_pairs.add((a, b))
+                adj[a].append((b, cost, lid))
+                link_cost[lid] = cost
     stats["usable_edges"] = sum(len(v) for v in adj.values())
     stats["distinct_node_pairs"] = len(
         {(u, v) for u, nbrs in adj.items() for (v, _c, _l) in nbrs})
@@ -916,9 +970,18 @@ class TaskCollector(object):
                     # intrazonal endpoint samples, not centroid ->
                     # centroid. Not a zero-path failure.
                     continue
-                self.add_zero(category, oz, dz, fn, tn,
-                              "origin and destination are the same node")
-                continue
+                if not (endpoint_eligible and oz != dz):
+                    self.add_zero(category, oz, dz, fn, tn,
+                                  "origin and destination are the same node")
+                    continue
+                # A tier-1 representative node (or a gateway) can
+                # coincide with the internal centroid when the
+                # external end sits right beside that zone. The
+                # identity nodes aren't the endpoints here, the
+                # sampled coordinates are, so keep the record and
+                # let the connector pairs decide. If no sample is
+                # usable, the fallback task is same-node and the
+                # pair reports zero with its reason, as it should.
             record = self.pair_record(oz, dz, fn, tn)
             record.categories.add(category)
             if share is not None:
@@ -1293,7 +1356,10 @@ def add_endpoint_samples(collector, path, coords, adj, snap_max_mi,
              "remap_beyond_cap_rows": 0,
              "remap_beyond_cap_weight": 0.0,
              "remap_cap_mi": snap_max_mi,
-             "same_node_dropped_weight": 0.0}
+             "same_node_dropped_weight": 0.0,
+             "ei_ie_both_ends_rows": 0,
+             "ei_ie_both_ends_weight": 0.0,
+             "ei_ie_gateway_rows": 0}
     collector.endpoint_stats = stats
     # Samples as tuples (category, oz, dz, identity, weight,
     # from_pt, to_pt, fixed_from, fixed_to); the file can carry a
@@ -1358,10 +1424,12 @@ def add_endpoint_samples(collector, path, coords, adj, snap_max_mi,
                 fixed_from = fixed_to = None
             else:
                 if fn_id is None or tn_id is None or (
-                        from_pt is None) == (to_pt is None):
-                    # Crossing identity missing, or lon/lat on both ends
-                    # or neither: the contract puts coordinates only on
-                    # the internal end.
+                        from_pt is None and to_pt is None):
+                    # Identity nodes missing, or no coordinates at
+                    # all. One end's coordinates means a gateway row
+                    # (the fixed node is the external end); both ends
+                    # means tier 1, where the external end is a real
+                    # street location and gets distributed endpoints.
                     if fn_id is not None and tn_id is not None:
                         attempted.add((oz, dz) + collector.repaired_identity(
                             oz, dz, fn_id, tn_id))
@@ -1372,13 +1440,20 @@ def add_endpoint_samples(collector, path, coords, adj, snap_max_mi,
                         stats["invalid_rows"] += 1
                         stats["invalid_weight"] += weight
                     continue
+                if from_pt is not None and to_pt is not None:
+                    stats["ei_ie_both_ends_rows"] += 1
+                    stats["ei_ie_both_ends_weight"] += weight
+                else:
+                    stats["ei_ie_gateway_rows"] += 1
                 identity = collector.repaired_identity(oz, dz, fn_id, tn_id)
                 fixed_from = fn_id if from_pt is None else None
                 fixed_to = tn_id if to_pt is None else None
-                # The fixed end keeps its distribution node exactly
-                # (crossing node; repair never substitutes a usable
-                # crossing endpoint, and identity already carries any
-                # centroid repair for matching).
+                # A fixed end keeps its distribution node exactly
+                # (the gateway node; centroid repair never
+                # substitutes it, because a pseudo zone has no
+                # centroid, and identity already carries any repair
+                # of the internal end for matching). Tier-1 rows
+                # have no fixed end at all.
                 if fixed_from is not None:
                     fixed_from = identity[0]
                 if fixed_to is not None:
@@ -1915,6 +1990,18 @@ def build_choice_sets(adj, link_cost, tasks, k=DEFAULT_K, max_rounds=0,
         if not task.paths:
             continue
         key = (task.oz, task.dz)
+        if task.kind == "ee":
+            # EE stays out of the merged choice set entirely. Its
+            # crossing zones are ordinary zone ids, so unioning its
+            # paths in put highway-stub paths under internal zone
+            # pairs, and guided agents drew them. No consumer needs
+            # EE here: agent generation reads ee_choice_sets.pkl for
+            # EE, and every downstream loader treats EE agents as
+            # frozen background by id band, with a Dijkstra fallback
+            # if an agent zone pair isn't in the guided dict.
+            _union_paths(ee_choice, ee_union_state, key,
+                         task.paths, max_paths_per_key)
+            continue
         key_categories[key].update(task.categories)
         if task.kind == "endpoint":
             contributed, fill = _append_slot_paths(
@@ -1924,9 +2011,6 @@ def build_choice_sets(adj, link_cost, tasks, k=DEFAULT_K, max_rounds=0,
         else:
             _union_paths(choice, union_state, key, task.paths,
                          max_paths_per_key)
-            if task.kind == "ee":
-                _union_paths(ee_choice, ee_union_state, key,
-                             task.paths, max_paths_per_key)
     # An entry can only be empty if every path was deduped against
     # itself, which cannot happen for the first path; guard anyway,
     # because an empty entry crashes the agent generator.
@@ -1945,6 +2029,8 @@ def build_choice_sets(adj, link_cost, tasks, k=DEFAULT_K, max_rounds=0,
         "seconds": time.time() - started,
         "covered_links": covered,
         "collisions": collisions,
+        "key_categories": {key: sorted(cats)
+                           for key, cats in key_categories.items()},
         "slots_contributed": slots_contributed,
         "duplicate_fill": duplicate_fill,
         "slots_rescaled": slots_rescaled,
@@ -2024,6 +2110,14 @@ def endpoint_report_lines(stats, share_totals, tasks, records):
         for cat in ("internal", "warmup", "ei_ie", "ei_ie_warmup")
         if stats["snap_fail_rows"].get(cat))
     lines.append("snap failures: %s" % (snap or "none"))
+    if stats.get("ei_ie_both_ends_rows") or stats.get("ei_ie_gateway_rows"):
+        lines.append(
+            "EI/IE sample rows: %d tier-1 with both ends distributed "
+            "(%.0f weight), %d gateway rows with the gateway node "
+            "fixed and the internal end distributed"
+            % (stats["ei_ie_both_ends_rows"],
+               stats["ei_ie_both_ends_weight"],
+               stats["ei_ie_gateway_rows"]))
     if stats["invalid_rows"]:
         lines.append("invalid sample rows dropped: %d (%.0f weight)"
                      % (stats["invalid_rows"],
@@ -2450,10 +2544,13 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
             "(pass --centroids with a zone_id,node_id CSV to choose)"
             % (node_path, dup_zones[:20]))
     if progress:
-        log("links: %d rows, %d usable, %d skipped; %d zone "
+        log("links: %d rows, %d usable, %d skipped (%d engine-skipped, "
+            "%d duplicate directed); %d zone "
             "centroids, %d nodes with coordinates"
             % (link_stats["rows"], link_stats["usable_edges"],
-               link_stats["skipped"], len(centroids), len(coords)))
+               link_stats["skipped"], link_stats.get("engine_skipped", 0),
+               link_stats.get("duplicates", 0), len(centroids),
+               len(coords)))
 
     origin_nodes, dest_nodes, substitutions, repair_notes = \
         repair_centroids(centroids, coords, adj,
@@ -2507,8 +2604,22 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
         stagnation_limit = ENDPOINT_STAGNATION_ROUNDS
         if effective_rounds <= 0:
             effective_rounds = max(2 * k, 4, endpoint_slots)
+    # EE tasks don't go in this call. Penalty rounds are shared by
+    # every destination from one origin node, so an EE crossing
+    # that also serves EI/IE gateways would get different alternate
+    # paths depending on how much EI/IE demand happened to share
+    # its origin. Eli wants EE completely separate, and the only
+    # way to mean that is a separate build below, with EE's own
+    # rounds and no endpoint-mode stagnation. Its crossings, pairs,
+    # and frozen construction aren't touched either way; what
+    # changes is that EI/IE can't reach into its paths any more,
+    # which also means ee_choice_sets.pkl may differ from the
+    # Dec 16 one, whose EE alternates were computed alongside the
+    # old 15-crossing EI/IE tasks.
+    ee_tasks = [t for t in tasks if t.kind == "ee"]
+    guided_tasks = [t for t in tasks if t.kind != "ee"]
     choice, ee_choice, stats = build_choice_sets(
-        adj, link_cost, tasks, k=k, max_rounds=effective_rounds,
+        adj, link_cost, guided_tasks, k=k, max_rounds=effective_rounds,
         workers=workers, max_paths_per_key=max_paths_per_key,
         progress=progress, stagnation_limit=stagnation_limit,
         cap_task_paths=endpoint_present)
@@ -2552,6 +2663,32 @@ def build_all(network_dir, demand_dir, choice_dir, audit_dir,
         progress=progress, stagnation_limit=stagnation_limit,
         cap_task_paths=endpoint_present)
     substitutions = substitutions + retry_subs
+    if ee_tasks:
+        if progress:
+            log("EE: %d task(s) in a separate build, so EI/IE "
+                "destinations can't share their penalty rounds"
+                % len(ee_tasks))
+        _c, ee_choice, ee_stats = build_choice_sets(
+            adj, link_cost, ee_tasks, k=k,
+            max_rounds=max_rounds if max_rounds > 0 else max(2 * k, 4),
+            workers=workers, max_paths_per_key=max_paths_per_key,
+            progress=progress, stagnation_limit=None,
+            cap_task_paths=False, choice=choice, ee_choice=ee_choice,
+            union_state=stats["union_state"],
+            ee_union_state=stats["ee_union_state"])
+        stats["dijkstra_runs"] += ee_stats["dijkstra_runs"]
+        stats["origins"] += ee_stats["origins"]
+        stats["seconds"] += ee_stats["seconds"]
+        merged_cats = {key: set(cats) for key, cats
+                       in stats.get("key_categories", {}).items()}
+        for key, cats in ee_stats.get("key_categories", {}).items():
+            merged_cats.setdefault(key, set()).update(cats)
+        stats["key_categories"] = {key: sorted(cats) for key, cats
+                                   in merged_cats.items()}
+        stats["collisions"] = {key: cats for key, cats
+                               in stats["key_categories"].items()
+                               if len(cats) > 1}
+        stats["covered_links"] = stats["union_state"][2]
     # Dedupe state is build-internal and can be large; covered_links
     # (kept in stats) is all the report needs from it.
     stats.pop("union_state", None)

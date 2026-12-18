@@ -15,10 +15,18 @@ Classification (by trip-end zone, after the return-leg reversal):
                   of the 405 zone centroids by coordinates (one
                   assignment per zone, from the zone's median trip-end
                   coordinates)
-  zones >= 600    external (609..1674 in the raw tables); mapped to the
-                  nearest EE crossing by coordinates, entry node for a
-                  leg entering the network, exit node for a leg leaving
-                  it (one assignment per external zone and direction)
+  zones >= 600    external (609..1674 in the raw tables); each leg end
+                  is placed from its own coordinates by
+                  ei_ie_gateways.py in three tiers (Eli, 2026-12-17):
+                  ends within snap range of a network node load at
+                  real streets like internal distributed endpoints,
+                  nearby ends use the full topology-derived boundary
+                  crossing set with capacity-aware spilling, and far
+                  ends enter or leave on highway crossings chosen by
+                  how little the crossing pulls the trip off its line.
+                  The old one-crossing-per-zone mapping onto the 15 EE
+                  crossings gridlocked the full-demand calibration
+                  and is gone. EE still uses those crossings, alone.
 A leg is II, EI, IE or EE from its two ends. Windows are warmup
 960-1019 and peak 1020-1079 (departure minute, inclusive bounds, the
 same convention as count_peak_trips.py).
@@ -39,13 +47,18 @@ Outputs:
       Same columns, warmup II legs, intrazonal included.
   demand/ei_ie_od_distribution.csv
       from_zone_id, to_zone_id, from_node_id, to_node_id, direction,
-      share -- peak EI/IE legs. The external end is the crossing zone
-      and its entry (EI) or exit (IE) node; the internal end is the
-      mapped zone and its centroid node. EI/IE agents are GUIDED and
-      counted with internal demand (Eli's decision), so this file is
-      a separate distribution, not folded into internal: an EI row
-      (crossing_zone -> zone) would otherwise collide with the II row
-      of the same zone pair in the choice set.
+      share -- peak EI/IE legs. The external end carries its own
+      pseudo zone id (one per used gateway node, one per external
+      zone with snapped tier-1 legs; see ei_ie_gateways.py) and the
+      gateway node, or a representative snapped node for tier 1.
+      The internal end is the mapped zone and its centroid node.
+      Pseudo zones are what keep zone pairs from colliding: with
+      100+ gateways borrowing ordinary zone ids, internal and EI/IE
+      paths would union into shared choice-set entries and agents
+      would draw each other's endpoints. The coordinator writes the
+      pseudo ids into the output input_zone.csv, because the engine
+      silently skips agents whose zone isn't defined there. EI/IE
+      agents are GUIDED and counted with internal demand.
   demand/warmup_ei_ie_od_distribution.csv
       Same columns, warmup EI/IE legs (warmup preload traffic).
   demand/ee_od_distribution.csv
@@ -71,8 +84,10 @@ Outputs:
       endpoints instead of the single zone centroid. Categories:
       internal (peak II, mapped zones differ), warmup (warmup II),
       ei_ie / ei_ie_warmup (peak/warmup EI/IE, keyed by the
-      distribution row's zones and node ids; coords only on the
-      internal end, blank on the crossing end). Internal/warmup rows
+      distribution row's zones and node ids). Gateway rows carry
+      coords only on the internal end, because the gateway node is
+      the external end; tier-1 rows carry both ends' coords, since
+      the external end is a real street location. Internal/warmup rows
       have blank node ids and both ends' coords. weight = pair leg
       count / samples emitted for the pair, so weights sum to the
       exact pair leg count; legs with missing coords are counted in
@@ -89,8 +104,15 @@ Outputs:
       (the data-driven agent counts), share-sum checks.
   audit/zone_mapping_audit.csv
       One row per 406..599 zone and per external zone seen: leg-end
-      counts, median lon/lat, assigned centroid zone / crossing,
-      assigned node(s), assignment distance.
+      counts, median lon/lat, assigned centroid zone for the
+      dropped-internal zones. External rows no longer name a single
+      crossing, because there isn't one any more.
+  demand/ei_ie_pseudo_zones.csv
+      The pseudo-zone table the coordinator appends to input_zone.csv.
+  audit/ei_ie_gateway_candidates.csv, ei_ie_gateway_loads.csv,
+  ei_ie_external_zone_tiers.csv
+      Every candidate stub (used or not), every gateway load with
+      its utilization, and tier counts per external zone.
 
 Contract extension for Builder 2 / coordinator (minimal):
   1. Choice sets for EI/IE and for split intrazonal rows are keyed by
@@ -146,6 +168,8 @@ import statistics
 import sys
 import time
 from collections import Counter, defaultdict
+
+import ei_ie_gateways
 
 TRIP_FILES = ("IntraflowTrips.csv", "InflowTrips.csv", "OutflowTrips.csv")
 TRIP_COLUMNS = ("origin", "originX", "originY", "destination",
@@ -537,16 +561,19 @@ def zone_medians(reservoirs):
     return medians
 
 
-def build_zone_assignments(medians, affine, centroids, crossings):
-    """One assignment per dropped-internal zone (406..599) and per
-    external zone (>= 600) seen in pass 1.
+def build_zone_assignments(medians, affine, centroids, crossings=None):
+    """One centroid assignment per dropped-internal zone (406..599),
+    and the median coordinates of every external zone (>= 600) seen
+    in pass 1.
 
-    Returns (dropped, external) where dropped is
-    {zone: (assigned_zone, centroid_node, dist_km, median_lonlat)} and
-    external is {zone: {"entry": (crossing, crossing_zone, entry_node,
-    dist_km), "exit": (...), "median_lonlat": (lon, lat)}}. Entry and
-    exit assignments are nearest-crossing by the respective node, so
-    they can in principle pick different crossings."""
+    External zones don't get an assignment here any more. Their legs
+    are placed one leg at a time from real trip-end coordinates by
+    ei_ie_gateways.py; the median survives only as the fallback for
+    a leg whose own external coordinates are missing, and for the
+    zone audit file. The crossings argument stays in the signature
+    so older callers don't break, but nothing reads it: EE crossings
+    are EE's business.
+    """
     dropped = {}
     external = {}
     centroid_list = [(zid, node, lon, lat)
@@ -561,19 +588,7 @@ def build_zone_assignments(medians, affine, centroids, crossings):
                              _dist_km(lon, lat, best[2], best[3]),
                              (lon, lat))
         elif zone >= 600:
-            entry = min(crossings,
-                        key=lambda c: _dist_km(lon, lat, *c["entry_xy"]))
-            exit_ = min(crossings,
-                        key=lambda c: _dist_km(lon, lat, *c["exit_xy"]))
-            external[zone] = {
-                "entry": (entry["crossing"], entry["zone"],
-                          entry["entry_node"],
-                          _dist_km(lon, lat, *entry["entry_xy"])),
-                "exit": (exit_["crossing"], exit_["zone"],
-                         exit_["exit_node"],
-                         _dist_km(lon, lat, *exit_["exit_xy"])),
-                "median_lonlat": (lon, lat),
-            }
+            external[zone] = {"median_lonlat": (lon, lat)}
     return dropped, external
 
 
@@ -602,6 +617,12 @@ class DemandCounts:
         self.internal_warmup = Counter()     # (oz, dz) mapped, II warmup
         self.ei_ie_peak = Counter()          # (direction, fz, tz, fn, tn)
         self.ei_ie_warmup = Counter()
+        # EI/IE legs wait here until pass 2 ends, because
+        # capacity-aware gateway assignment has to see a whole
+        # window's demand before it can spill anything. About 335k
+        # legs at full demand, so holding them costs little.
+        self.ei_ie_legs = []
+        self.ei_ie_gateway_result = None
         self.dep_internal = Counter()        # minute -> legs
         self.dep_warmup = Counter()
         self.dep_ei_ie = Counter()
@@ -703,20 +724,6 @@ def _classify_leg(counts, window, leg_type, oz, dz, o_xy, d_xy,
                                           centroids[z][1],
                                           centroids[z][2]))
 
-    def crossing_end(zone, xy, direction):
-        got = external.get(zone)
-        if got is not None:
-            return got[direction]  # (crossing, zone, node, dist)
-        counts.fallback_mappings += 1
-        if xy is None:
-            return None
-        lon, lat = affine.apply(*xy)
-        key = "entry_xy" if direction == "entry" else "exit_xy"
-        node_key = "entry_node" if direction == "entry" else "exit_node"
-        best = min(crossings, key=lambda c: _dist_km(lon, lat, *c[key]))
-        return (best["crossing"], best["zone"], best[node_key],
-                _dist_km(lon, lat, *best[key]))
-
     if kind == "II":
         moz = mapped_internal(oz, o_xy)
         mdz = mapped_internal(dz, d_xy)
@@ -746,33 +753,38 @@ def _classify_leg(counts, window, leg_type, oz, dz, o_xy, d_xy,
                 counts.endpoint_missing_coords[category] += 1
     elif kind in ("EI", "IE"):
         if kind == "EI":
-            ext = crossing_end(oz, o_xy, "entry")
-            moz = None
-            mdz = mapped_internal(dz, d_xy)
-            if ext is None or mdz is None:
-                counts.skipped_bad_zone += 1
-                return kind, False
-            row = ("EI", ext[1], mdz, ext[2], centroids[mdz][0])
+            external_zone, ext_xy = oz, o_xy
+            internal_zone = mapped_internal(dz, d_xy)
+            internal_raw = d_xy
         else:
-            moz = mapped_internal(oz, o_xy)
-            ext = crossing_end(dz, d_xy, "exit")
-            if ext is None or moz is None:
-                counts.skipped_bad_zone += 1
-                return kind, False
-            row = ("IE", moz, ext[1], centroids[moz][0], ext[2])
-        category = "ei_ie" if window == "peak" else "ei_ie_warmup"
-        internal_xy = d_xy if kind == "EI" else o_xy
-        if internal_xy is None:
-            counts.endpoint_missing_coords[category] += 1
+            external_zone, ext_xy = dz, d_xy
+            internal_zone = mapped_internal(oz, o_xy)
+            internal_raw = o_xy
+        if internal_zone is None:
+            counts.skipped_bad_zone += 1
+            return kind, False
+        if ext_xy is not None:
+            external_xy = affine.apply(*ext_xy)
+            source = "leg"
+        elif external_zone in external:
+            # The leg's own external coordinates are missing. The
+            # zone median is a worse location, but it's a location,
+            # and the gateway log counts every leg placed this way.
+            external_xy = external[external_zone]["median_lonlat"]
+            source = "zone_median"
+            counts.fallback_mappings += 1
         else:
-            lon, lat = affine.apply(*internal_xy)
-            item = ((None, None, lon, lat) if kind == "EI"
-                    else (lon, lat, None, None))
-            counts.add_endpoint_sample((category,) + row[1:], item)
-        if window == "peak":
-            counts.ei_ie_peak[row] += 1
-        else:
-            counts.ei_ie_warmup[row] += 1
+            external_xy = None
+            source = "missing"
+        counts.ei_ie_legs.append({
+            "window": window, "direction": kind,
+            "external_zone": external_zone,
+            "internal_zone": internal_zone,
+            "external_xy": external_xy,
+            "external_xy_source": source,
+            "internal_xy": (affine.apply(*internal_raw)
+                            if internal_raw is not None else None),
+        })
     # EE legs in the data are counted in the matrix/manifest only; the
     # EE distribution itself is the carried-over uniform crossing
     # construction (see module docstring).
@@ -860,6 +872,93 @@ def pass2_count(trips_dir, centroids, dropped, external, affine,
                             counts.dep_warmup_ei_ie[minute] += 1
         counts.per_file[name] = st
     return counts
+
+
+def place_ei_ie_legs(counts, centroids, node_xy, link_path,
+                     existing_zone_ids, gateway_options=None):
+    """Run the three-tier gateway assignment over the collected
+    EI/IE legs, then fill the distribution counters and endpoint
+    samples from the placed legs.
+
+    Distribution rows are (direction, from_zone, to_zone, from_node,
+    to_node) as before, but the external zone is now a pseudo zone
+    and the external node is the gateway node itself (tiers 2/3) or
+    a representative snapped node (tier 1). Endpoint samples keep
+    the existing reservoir and cap per zone pair. Gateway rows
+    sample the internal end only; tier-1 rows sample both ends, so
+    the choice-set builder can snap and cluster the external end
+    exactly the way it handles an internal trip end.
+    """
+    options = dict(gateway_options or {})
+    result = ei_ie_gateways.assign_external_legs(
+        counts.ei_ie_legs, node_xy, centroids, link_path,
+        existing_zone_ids=existing_zone_ids,
+        log=lambda msg: print("[demand] %s" % msg, flush=True),
+        **options)
+    counts.ei_ie_gateway_result = result
+    for leg in counts.ei_ie_legs:
+        pseudo = leg["pseudo_zone"]
+        internal = leg["internal_zone"]
+        centroid_node = centroids[internal][0]
+        if leg["tier"] == 1:
+            external_node = result["representatives"][
+                (pseudo, leg["direction"])]
+        else:
+            external_node = leg["gateway_node"]
+        if leg["direction"] == "EI":
+            row = ("EI", pseudo, internal, external_node, centroid_node)
+        else:
+            row = ("IE", internal, pseudo, centroid_node, external_node)
+        counter = (counts.ei_ie_peak if leg["window"] == "peak"
+                   else counts.ei_ie_warmup)
+        counter[row] += 1
+        category = ("ei_ie" if leg["window"] == "peak"
+                    else "ei_ie_warmup")
+        if leg["internal_xy"] is None:
+            # In the distribution, not in the samples. The sample
+            # weights for the zone pair still sum to its exact leg
+            # count, which is how the writer has always handled
+            # missing coordinates.
+            counts.endpoint_missing_coords[category] += 1
+            continue
+        ilon, ilat = leg["internal_xy"]
+        if leg["tier"] == 1:
+            # The screened street node's coordinates, not the raw
+            # trip end: the choice-set builder snaps independently,
+            # and raw coordinates could let it rediscover the stub
+            # or cul-de-sac the screening just rejected.
+            elon, elat = leg["snapped_xy"]
+            item = ((elon, elat, ilon, ilat)
+                    if leg["direction"] == "EI"
+                    else (ilon, ilat, elon, elat))
+        else:
+            item = ((None, None, ilon, ilat)
+                    if leg["direction"] == "EI"
+                    else (ilon, ilat, None, None))
+        counts.add_endpoint_sample((category,) + row[1:], item)
+    # The counters have to account for every collected leg. Shares
+    # renormalize later only where they always have (zero-path zone
+    # pairs at agent generation), never here.
+    placed = (sum(counts.ei_ie_peak.values())
+              + sum(counts.ei_ie_warmup.values()))
+    if placed != len(counts.ei_ie_legs):
+        raise AssertionError(
+            "EI/IE distribution counters hold %d legs, but %d were "
+            "collected" % (placed, len(counts.ei_ie_legs)))
+    return result
+
+
+def read_existing_zone_ids(zone_path):
+    """Zone ids in one CSV's zone_id column, if the file is there."""
+    if not zone_path or not os.path.isfile(zone_path):
+        return []
+    ids = []
+    with open(zone_path, newline="", encoding="utf-8-sig") as fh:
+        for row in csv.DictReader(fh):
+            zid = _i(row.get("zone_id"))
+            if zid is not None:
+                ids.append(zid)
+    return ids
 
 
 # ----------------------------------------------------------------------
@@ -1061,8 +1160,9 @@ def write_endpoint_samples(counts, path, lineterminator="\r\n"):
 
 def write_zone_audit(counts, dropped, external, path,
                      lineterminator="\r\n"):
-    """One row per mapped zone: 406..599 -> centroid, >=600 -> crossing
-    (entry and exit assignments). Leg-end counts are peak/warmup ends
+    """One row per mapped zone: 406..599 -> centroid, >=600 listed
+    with their medians (their legs go to many gateways now, so the
+    old single-crossing columns stay blank). Leg-end counts are peak/warmup ends
     in classified legs; zones assigned in pass 1 but with no in-window
     ends still appear with zero counts."""
     rows = []
@@ -1074,16 +1174,14 @@ def write_zone_audit(counts, dropped, external, path,
                      assigned, node, "%.4f" % dist,
                      "", "", "", "", "", ""])
     for zone in sorted(external):
-        got = external[zone]
-        lon, lat = got["median_lonlat"]
+        # No single crossing to name any more. Tier counts and the
+        # gateways this zone's legs actually used live in
+        # ei_ie_external_zone_tiers.csv and ei_ie_gateway_loads.csv.
+        lon, lat = external[zone]["median_lonlat"]
         ends = counts.zone_ends.get(zone, Counter())
-        e_cross, e_zone, e_node, e_dist = got["entry"]
-        x_cross, x_zone, x_node, x_dist = got["exit"]
         rows.append([zone, "external", ends.get("peak", 0),
                      ends.get("warmup", 0), "%.7f" % lon, "%.7f" % lat,
-                     "", "", "",
-                     e_cross, e_zone, e_node, "%.4f" % e_dist,
-                     x_cross, x_zone, x_node, "%.4f" % x_dist])
+                     "", "", "", "", "", "", "", "", "", "", ""])
     # The two row shapes differ; pad dropped rows to the full width.
     width = 17
     rows = [r + [""] * (width - len(r)) for r in rows]
@@ -1109,7 +1207,13 @@ def build_demand(trips_dir, node_path, crossings_path, ee_pairs_path,
                  demand_dir, audit_dir, ee_directed=False,
                  halbert_gate=276757, max_affine_rms_km=5.0,
                  reservoir_cap=400, intrazonal_cap=100,
-                 endpoint_sample_cap=20, lineterminator="\r\n"):
+                 endpoint_sample_cap=20, lineterminator="\r\n",
+                 link_path=None, zone_path=None, gateway_snap_mi=1.0,
+                 gateway_far_mi=25.0, gateway_target_util=0.80,
+                 gateway_min_class="tertiary",
+                 gateway_min_centroid_mi=0.0, gateway_spill_mi=5.0,
+                 gateway_spill_detour_mi=10.0,
+                 gateway_spill_candidates=25):
     """Run the full demand build. Writes distributions to demand_dir
     and manifest/audit to audit_dir; returns a summary dict with the
     exact leg counts per category (for the coordinator's agent-count
@@ -1131,6 +1235,19 @@ def build_demand(trips_dir, node_path, crossings_path, ee_pairs_path,
                          "missing?)" % (len(centroids), node_path))
     crossings = read_crossings(crossings_path, node_xy)
     ee_pairs = read_ee_pairs(ee_pairs_path)
+    # EI/IE gateways come from link topology, so the demand build
+    # needs the link file now. It defaults to the one beside the
+    # node file, which is where every layout so far has kept it.
+    if link_path is None:
+        link_path = os.path.join(os.path.dirname(os.path.abspath(node_path)),
+                                 "input_link.csv")
+    if not os.path.isfile(link_path):
+        raise FileNotFoundError(
+            "link file not found: %s (EI/IE gateway candidates come "
+            "from link topology; pass link_path / --links)" % link_path)
+    if zone_path is None:
+        zone_path = os.path.join(os.path.dirname(os.path.abspath(node_path)),
+                                 "input_zone.csv")
 
     reservoirs, pass1_stats = pass1_collect(trips_dir, reservoir_cap)
     gate = pass1_stats["IntraflowTrips.csv"]["halbert_gate"]
@@ -1149,6 +1266,25 @@ def build_demand(trips_dir, node_path, crossings_path, ee_pairs_path,
     counts = pass2_count(trips_dir, centroids, dropped, external,
                          affine, crossings, intrazonal_cap,
                          endpoint_sample_cap)
+    gateway_result = place_ei_ie_legs(
+        counts, centroids, node_xy, link_path,
+        # Pseudo zones clear every zone id anyone already uses:
+        # input_zone, node zone ids (including any above 405),
+        # activity locations, EE crossings, and EE pair zones.
+        read_existing_zone_ids(zone_path)
+        + read_existing_zone_ids(node_path)
+        + read_existing_zone_ids(os.path.join(
+            os.path.dirname(os.path.abspath(node_path)),
+            "input_activity_location.csv"))
+        + [c["zone"] for c in crossings]
+        + [z for pair in ee_pairs for z in pair[:2]],
+        {"snap_mi": gateway_snap_mi, "far_mi": gateway_far_mi,
+         "target_util": gateway_target_util,
+         "min_class": gateway_min_class,
+         "min_centroid_mi": gateway_min_centroid_mi,
+         "spill_mi": gateway_spill_mi,
+         "spill_detour_mi": gateway_spill_detour_mi,
+         "spill_candidates": gateway_spill_candidates})
 
     os.makedirs(demand_dir, exist_ok=True)
     os.makedirs(audit_dir, exist_ok=True)
@@ -1199,6 +1335,8 @@ def build_demand(trips_dir, node_path, crossings_path, ee_pairs_path,
         counts, dropped, external,
         os.path.join(audit_dir, "zone_mapping_audit.csv"),
         lineterminator)
+    written["ei_ie_gateways"] = ei_ie_gateways.write_audit(
+        gateway_result, audit_dir, demand_dir, lineterminator)
 
     def legs(window, kind):
         return sum(v for (w, k, _), v in counts.matrix.items()
@@ -1237,6 +1375,7 @@ def build_demand(trips_dir, node_path, crossings_path, ee_pairs_path,
         "fallback_mappings": counts.fallback_mappings,
         "skipped_bad_zone": counts.skipped_bad_zone,
         "written": written,
+        "ei_ie_gateways": gateway_result["stats"],
         "elapsed_s": time.time() - t0,
     }
     # Cross-check: distribution totals must equal the matrix legs.
@@ -1358,7 +1497,7 @@ def _manifest_text(s, trips_dir, node_path, crossings_path, ee_pairs_path,
     add("  intrazonal endpoint pairs sampled: %d rows"
         % s["written"]["intrazonal_pairs"]["rows"])
     es = s["written"]["endpoint_samples"]
-    add("  endpoint samples (cap %d per OD pair): %d rows; pairs "
+    add("  endpoint samples (cap %d per zone pair): %d rows; pairs "
         "covered internal %d, warmup %d, ei_ie %d, ei_ie_warmup %d"
         % (es["cap"], es["rows"], es["pairs"]["internal"],
            es["pairs"]["warmup"], es["pairs"]["ei_ie"],
@@ -1367,6 +1506,23 @@ def _manifest_text(s, trips_dir, node_path, crossings_path, ee_pairs_path,
     add("  zone mapping audit: %d rows (%d dropped-internal zones, "
         "%d external zones)"
         % (za["rows"], za["dropped_zones"], za["external_zones"]))
+    add("")
+    add("EI/IE gateways (three tiers; EE untouched)")
+    add("------------------------------------------")
+    for line in ei_ie_gateways.stats_lines(s["ei_ie_gateways"]):
+        add("  " + line)
+    gw = s["written"]["ei_ie_gateways"]
+    add("  files: %d pseudo zones, %d candidates, %d gateway loads, "
+        "%d external-zone tier rows"
+        % (gw["pseudo_zones"], gw["candidates"], gw["loads"],
+           gw["zone_tiers"]))
+    add("  timing defaults, stated plainly: far legs inject at "
+        "their gateway at the original departure minute, so the "
+        "outside-network drive isn't shifted earlier; capacity caps "
+        "hold in expectation over the hour, not minute by minute, "
+        "and the departure profile can still bunch arrivals; agent "
+        "sampling is multinomial, so realized gateway loads won't "
+        "exactly equal the capped counts here.")
     add("")
     add("Warnings / skipped")
     add("------------------")
@@ -1416,7 +1572,44 @@ def main(argv=None):
                     help="max sampled endpoint pairs per zone/window")
     ap.add_argument("--endpoint-sample", type=int, default=20,
                     help="max sampled endpoint pairs per interzonal "
-                         "OD pair (default 20)")
+                         "zone pair (default 20)")
+    ap.add_argument("--links", default=None,
+                    help="input_link.csv for EI/IE gateway topology "
+                         "(default: beside --nodes)")
+    ap.add_argument("--zones", default=None,
+                    help="input_zone.csv, so pseudo zones clear every "
+                         "defined id (default: beside --nodes)")
+    ap.add_argument("--gateway-snap-mi", type=float, default=1.0,
+                    help="tier 1: external ends this close to a "
+                         "direction-usable node load at real streets "
+                         "(default 1.0, matching internal snapping)")
+    ap.add_argument("--gateway-far-mi", type=float, default=25.0,
+                    help="tier 3: ends farther than this from every "
+                         "direction-capable crossing use highway "
+                         "crossings only (default 25)")
+    ap.add_argument("--gateway-target-util", type=float, default=0.80,
+                    help="capacity-aware spilling target, as a share "
+                         "of hourly link capacity for external "
+                         "demand alone (default 0.80)")
+    ap.add_argument("--gateway-min-class", default="tertiary",
+                    choices=ei_ie_gateways.CLASSES,
+                    help="weakest road class that counts as a gateway")
+    ap.add_argument("--gateway-spill-mi", type=float, default=5.0,
+                    help="tier-2 spill window: crossings within this "
+                         "many miles beyond the nearest one's distance "
+                         "(default 5; past it, utilization ceilings "
+                         "step up locally)")
+    ap.add_argument("--gateway-spill-detour-mi", type=float, default=10.0,
+                    help="tier-3 spill window in detour miles "
+                         "(default 10)")
+    ap.add_argument("--gateway-spill-candidates", type=int, default=25,
+                    help="most crossings one unit may spill across "
+                         "(default 25, the audit script's count)")
+    ap.add_argument("--gateway-min-centroid-mi", type=float, default=0.0,
+                    help="drop candidate stubs closer than this to a "
+                         "zone centroid (default 0: keep the full "
+                         "approved candidate set, interior stubs "
+                         "included)")
     args = ap.parse_args(argv)
     demand_dir = args.demand_dir or os.path.join(args.out_root, "demand")
     audit_dir = args.audit_dir or os.path.join(args.out_root, "audit")
@@ -1427,7 +1620,16 @@ def main(argv=None):
             halbert_gate=args.halbert_gate,
             max_affine_rms_km=args.max_affine_rms_km,
             intrazonal_cap=args.intrazonal_sample,
-            endpoint_sample_cap=args.endpoint_sample)
+            endpoint_sample_cap=args.endpoint_sample,
+            link_path=args.links, zone_path=args.zones,
+            gateway_snap_mi=args.gateway_snap_mi,
+            gateway_far_mi=args.gateway_far_mi,
+            gateway_target_util=args.gateway_target_util,
+            gateway_min_class=args.gateway_min_class,
+            gateway_min_centroid_mi=args.gateway_min_centroid_mi,
+            gateway_spill_mi=args.gateway_spill_mi,
+            gateway_spill_detour_mi=args.gateway_spill_detour_mi,
+            gateway_spill_candidates=args.gateway_spill_candidates)
     except (FileNotFoundError, ValueError) as e:
         print("ERROR: %s" % e, file=sys.stderr)
         return 1

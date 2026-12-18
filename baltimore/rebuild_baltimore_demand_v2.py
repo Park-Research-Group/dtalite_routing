@@ -3,7 +3,7 @@
 
 One command on the lab machine:
 
-  python rebuild_baltimore_demand.py ^
+  python baltimore\rebuild_baltimore_demand_v2.py ^
       --trips-dir "D:\\Key Bridge Code\\Proposed system all" ^
       --network-dir baltimore_base_input_files ^
       --ee-pairs baltimore_base_input_files\\ee_od_pairs_crossing_level.csv ^
@@ -14,6 +14,14 @@ Stages:
   2. Demand distributions from the raw trip tables
      (build_demand_distributions.py), with the Halbert 276,757
      reproduction gate and the affine coordinate-transform fit.
+     EI/IE external ends are placed here by ei_ie_gateways.py in
+     three tiers (snapped to real streets, nearby boundary
+     crossings with capacity-aware spilling, far highway crossings
+     by bearing), each gateway and snapped external zone under its
+     own pseudo zone id. This script then appends those ids to the
+     output network's input_zone.csv. Don't skip that in a hand
+     rebuild: the engine silently skips an agent whose zone isn't
+     defined there, so EI/IE would vanish without an error.
   3. Fold EI/IE shares into the internal/warmup distributions so the
      existing wholerunner contract works unchanged: EI/IE and
      intrazonal agents are guided, in the internal ID band, counted
@@ -31,8 +39,10 @@ Output layout:
                                  coverage report
 
 Refuses to write into a non-empty output folder without --force.
-Sibling modules build_demand_distributions.py, build_choice_sets.py
-and find_ee_counterparts.py must sit next to this script.
+Sibling modules build_demand_distributions.py, ei_ie_gateways.py,
+build_choice_sets.py and find_ee_counterparts.py must sit next to
+this script. EE is stage 1 and nothing else; the gateway work
+doesn't touch its crossings, pairs, or frozen construction.
 """
 
 import argparse
@@ -47,6 +57,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import build_choice_sets
+import ei_ie_gateways
 import build_demand_distributions
 import find_ee_counterparts
 
@@ -166,6 +177,68 @@ def adapt_intrazonal_samples(demand_dir):
     return len(rows)
 
 
+def append_pseudo_zones(network_dir, demand_dir):
+    """Define the EI/IE pseudo zones in the output input_zone.csv.
+
+    This is the step that makes pseudo zones safe. The engine reads
+    input_zone.csv into a zone map and silently skips any agent
+    whose from/to zone isn't in it (pysim/network.py mirrors
+    Agent.cpp here), while a defined zone whose agents carry real
+    endpoint nodes needs no centroid and no activity locations.
+    Ids were allocated above every existing id, so an overlap here
+    means the network copy and the demand build disagree, and
+    that's fatal rather than something to paper over.
+    """
+    pseudo_path = os.path.join(demand_dir, "ei_ie_pseudo_zones.csv")
+    zone_path = os.path.join(network_dir, "input_zone.csv")
+    pseudo = read_csv_rows(pseudo_path)
+    if not os.path.isfile(zone_path) and pseudo:
+        raise ValueError(
+            "%s doesn't exist, so %d EI/IE pseudo zones aren't "
+            "defined anywhere and the engine would silently skip "
+            "every EI/IE agent. This is fatal even with "
+            "--allow-missing-engine-inputs; copy the real "
+            "input_zone.csv into the network folder and rerun."
+            % (zone_path, len(pseudo)))
+    if not os.path.isfile(zone_path):
+        return 0
+    with open(zone_path, newline="", encoding="utf-8-sig") as fh:
+        reader = csv.DictReader(fh)
+        fields = list(reader.fieldnames or [])
+        rows = list(reader)
+    if "zone_id" not in fields:
+        raise ValueError("%s has no zone_id column (columns: %s)"
+                         % (zone_path, fields))
+    existing = {int(float(r["zone_id"])) for r in rows
+                if (r.get("zone_id") or "").strip()}
+    overlap = sorted(existing & {int(r["pseudo_zone_id"])
+                                 for r in pseudo})
+    if overlap:
+        raise ValueError(
+            "EI/IE pseudo zone ids %s already exist in %s; the "
+            "demand build allocated them against a different zone "
+            "file" % (overlap[:10], zone_path))
+    for r in pseudo:
+        row = {f: "" for f in fields}
+        row["zone_id"] = r["pseudo_zone_id"]
+        for col in ("lon", "x_coord", "longitude"):
+            if col in row:
+                row[col] = r["lon"]
+        for col in ("lat", "y_coord", "latitude"):
+            if col in row:
+                row[col] = r["lat"]
+        if "geometry" in row:
+            row["geometry"] = "POINT (%s %s)" % (r["lon"], r["lat"])
+        rows.append(row)
+    write_csv_rows(zone_path, fields, rows)
+    log("network: input_zone.csv now defines %d zones (%d original "
+        "+ %d EI/IE pseudo zones, ids %s..%s)"
+        % (len(rows), len(existing), len(pseudo),
+           pseudo[0]["pseudo_zone_id"] if pseudo else "-",
+           pseudo[-1]["pseudo_zone_id"] if pseudo else "-"))
+    return len(pseudo)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--trips-dir", required=True,
@@ -184,7 +257,7 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true",
                     help="write into a non-empty output folder")
     ap.add_argument("--allow-zero-pairs", action="store_true",
-                    help="accept OD pairs with no choice-set path")
+                    help="accept zone pairs with no choice-set path")
     ap.add_argument("--endpoint-sample-cap", type=int, default=100,
                     help="sampled real trip ends per zone pair "
                          "(default 100)")
@@ -195,6 +268,40 @@ def main(argv=None):
                          "from --network-dir; default is fatal, "
                          "because the runner dies in sandbox setup "
                          "without them")
+    ap.add_argument("--gateway-snap-mi", type=float, default=1.0,
+                    help="tier 1: EI/IE external ends this close to a "
+                         "direction-usable node load at real streets "
+                         "(default 1.0 mi, matching internal "
+                         "endpoint snapping)")
+    ap.add_argument("--gateway-far-mi", type=float, default=25.0,
+                    help="tier 3: ends farther than this from every "
+                         "direction-capable crossing use highway "
+                         "crossings only, ranked by detour off the "
+                         "trip line (default 25 mi)")
+    ap.add_argument("--gateway-target-util", type=float, default=0.80,
+                    help="capacity-aware spilling target as a share "
+                         "of hourly link capacity, external demand "
+                         "alone and per window (default 0.80; the "
+                         "headroom is for internal traffic on shared "
+                         "links, and 80%% is already generous)")
+    ap.add_argument("--gateway-min-class", default="tertiary",
+                    choices=ei_ie_gateways.CLASSES,
+                    help="weakest road class that counts as an EI/IE "
+                         "gateway (default tertiary, the audited set)")
+    ap.add_argument("--gateway-spill-mi", type=float, default=5.0,
+                    help="tier-2 spill window beyond the nearest "
+                         "crossing (default 5 mi; past it ceilings "
+                         "step up locally)")
+    ap.add_argument("--gateway-spill-detour-mi", type=float, default=10.0,
+                    help="tier-3 spill window in detour miles "
+                         "(default 10)")
+    ap.add_argument("--gateway-spill-candidates", type=int, default=25,
+                    help="most crossings one unit may spill across "
+                         "(default 25)")
+    ap.add_argument("--gateway-min-centroid-mi", type=float, default=0.0,
+                    help="drop candidate stubs closer than this to a "
+                         "zone centroid (default 0: keep the full "
+                         "approved set, interior stubs included)")
     ap.add_argument("--endpoint-max-distinct-per-pair", type=int,
                     default=5,
                     help="max distinct routes per connector pair "
@@ -202,6 +309,20 @@ def main(argv=None):
     args = ap.parse_args(argv)
     t0 = time.time()
 
+    # Validate inputs before --force purges anything. The old order
+    # could delete a good build and only then discover a typo'd
+    # trips folder.
+    required = [os.path.join(args.trips_dir, n) for n in
+                ("IntraflowTrips.csv", "InflowTrips.csv",
+                 "OutflowTrips.csv")]
+    required += [os.path.join(args.network_dir, n) for n in
+                 ("input_link.csv", "input_node.csv", "input_zone.csv")]
+    required.append(args.ee_pairs)
+    missing_inputs = [q for q in required if not os.path.isfile(q)]
+    if missing_inputs:
+        print("ERROR: missing input(s), nothing touched: %s"
+              % ", ".join(missing_inputs))
+        return 2
     out = args.out
     if os.path.isdir(out) and os.listdir(out) and not args.force:
         print("ERROR: %s exists and is not empty. Rename it (e.g. "
@@ -287,13 +408,25 @@ def main(argv=None):
         os.path.join(args.network_dir, "input_node.csv"),
         crossings, directed, dirs["demand"], dirs["audit"],
         ee_directed=True, halbert_gate=args.halbert_gate,
-        endpoint_sample_cap=args.endpoint_sample_cap)
+        endpoint_sample_cap=args.endpoint_sample_cap,
+        link_path=os.path.join(args.network_dir, "input_link.csv"),
+        zone_path=os.path.join(args.network_dir, "input_zone.csv"),
+        gateway_snap_mi=args.gateway_snap_mi,
+        gateway_far_mi=args.gateway_far_mi,
+        gateway_target_util=args.gateway_target_util,
+        gateway_min_class=args.gateway_min_class,
+        gateway_min_centroid_mi=args.gateway_min_centroid_mi,
+        gateway_spill_mi=args.gateway_spill_mi,
+        gateway_spill_detour_mi=args.gateway_spill_detour_mi,
+        gateway_spill_candidates=args.gateway_spill_candidates)
     legs = summary["legs"]
     written = summary["written"]
     log("demand legs: peak II %d, peak EI/IE %d, peak EE(data) %d, "
         "warmup II %d, warmup EI/IE %d"
         % (legs["peak_II"], legs["peak_EI_IE"], legs["peak_EE_data"],
            legs["warmup_II"], legs["warmup_EI_IE"]))
+
+    n_pseudo = append_pseudo_zones(dirs["network"], dirs["demand"])
 
     # --- stage 3: fold EI/IE into guided distributions ---
     log("stage 3: folding EI/IE into internal/warmup distributions")
@@ -337,7 +470,7 @@ def main(argv=None):
             "single node and got no path; diagonal entries use the "
             "remaining endpoint pairs" % zero)
     if fatal_zero and not args.allow_zero_pairs:
-        print("ERROR: %d OD pair(s) got no path; see audit\\"
+        print("ERROR: %d zone pair(s) got no path; see audit\\"
               "choice_set_zero_pairs.csv (pass --allow-zero-pairs to "
               "accept)" % len(fatal_zero))
         return 3
@@ -352,6 +485,20 @@ def main(argv=None):
         fh.write("choice_set_keys: %d\r\n" % len(result["choice"]))
         fh.write("zero_path_pairs: %d (fatal %d)\r\n"
                  % (zero, len(fatal_zero)))
+        gw = summary["ei_ie_gateways"]
+        fh.write("ei_ie_gateways: %d candidates, %d gateway nodes "
+                 "used, %d snapped external zones, %d pseudo zones "
+                 "defined in network/input_zone.csv\r\n"
+                 % (gw["candidates"], gw["gateways_used"],
+                    gw["snapped_zones"], n_pseudo))
+        for window in sorted(gw["per_window"]):
+            w = gw["per_window"][window]
+            fh.write("ei_ie_%s: %d legs, tier1 %d, tier2 %d, tier3 "
+                     "%d, unplaced %d, max gateway utilization %.3f, "
+                     "%d node-directions over target\r\n"
+                     % (window, w["legs"], w["tiers"][1], w["tiers"][2],
+                        w["tiers"][3], w["unplaced"],
+                        w["max_utilization"], len(w["over_target"])))
         for name in ("choice_sets.pkl", "ee_choice_sets.pkl"):
             path = os.path.join(dirs["choice_sets"], name)
             digest = hashlib.md5()
@@ -370,13 +517,17 @@ def main(argv=None):
         "here. The command below is the EE=0 internal-fit baseline; "
         "replace --ee-agents with the fitted level for the highway "
         "sweep." % legs["peak_EE_data"])
+    log("WARNING: the runner auto-clears its results directory. "
+        "The command below uses a fresh name on purpose; don't "
+        "point it at results_cal_new or any results you want to "
+        "keep.")
     log("internal-fit calibration command (EE=0 baseline):")
     print("python wholerunner_baltimore\\wholerunner.py "
           "--network baltimore --mode calibration "
           "--data-dir %s\\network --dist-dir %s\\demand "
           "--choice-sets-dir %s\\choice_sets "
           "--agents %d --ee-agents 0 --warmup-agents %d "
-          "--seed 42 --tests 1 --results-dir results_cal_new"
+          "--seed 42 --tests 1 --results-dir results_cal_gateway_v1"
           % (out, out, out, guided, warmup))
     return 0
 
