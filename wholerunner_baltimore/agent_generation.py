@@ -47,7 +47,7 @@ expectation, not exactly):
   internal peak  N agents, departures 1020-1079 (empirical profile).
       Agent IDs 1..N. from/to nodes from the chosen path (first/last).
   EE             E agents, departures uniform over the EE window:
-                 960-1080 when warmup agents were requested (even
+                 900-1080 when warmup agents were requested (even
                  if the still-en-route filter later drops them all)
                  or ee_window_widened=True, else 1020-1080 peak hour
                  only (see EE_WINDOW note).
@@ -117,8 +117,8 @@ WARMUP_ID_BASE = 70000000
 INTERNAL_WINDOW = (1020.0, 1080.0)   # 5:00-6:00 PM peak hour
 WARMUP_WINDOW = (960.0, 1020.0)      # 4:00-5:00 PM warmup hour
 EE_WINDOW = (1020.0, 1080.0)        # EE peak-hour-only window.
-EE_WINDOW_WIDENED = (960.0, 1080.0)  # EE spans warmup + peak hours.
-# EE conceptually spans 960-1080 (both hours). It was restricted to
+EE_WINDOW_WIDENED = (900.0, 1080.0)  # EE preload + warmup + peak (v3).
+# EE conceptually spans 900-1080 (both hours). It was restricted to
 # 1020-1080 while DTASettings started the simulation at 1020, because
 # agents departing before the window start made DTALite exit early
 # with empty output (Test 2). generate_agents uses
@@ -127,7 +127,7 @@ EE_WINDOW_WIDENED = (960.0, 1080.0)  # EE spans warmup + peak hours.
 # peak-hour EE_WINDOW otherwise. "Requested" matters once the
 # still-en-route filter below is on: the filter can drop every
 # warmup agent, but the EE departures were still drawn over
-# 960-1080, so the runner keys its sandbox widening off the same
+# 900-1080, so the runner keys its sandbox widening off the same
 # fact -- it widens the simulation and demand-loading windows to
 # 960 whenever warmup agents were actually written OR EE agents
 # were generated alongside a nonzero warmup request (see
@@ -670,11 +670,11 @@ def generate_agents(data_dir, dist_dir, n_internal, n_ee, n_warmup,
         the file is searched next to data_dir/dist_dir (see
         _find_ee_choice_sets). Required when n_ee > 0; EE pairs are
         never filtered against the internal choice_sets.pkl.
-    ee_window_widened: True -> EE departures uniform 960-1080;
+    ee_window_widened: True -> EE departures uniform 900-1080;
         False -> uniform 1020-1080; None (default) -> widened iff
         warmup was requested (n_warmup > 0). The runner keys its
         sandbox widening off the same fact, so the simulation window
-        still starts at 960 even when the still-en-route filter
+        still starts at 900 even when the still-en-route filter
         drops every warmup agent but widened EE departures remain.
 
     warmup_enroute_only: when True, generate the full warmup group
@@ -938,11 +938,11 @@ def main(argv=None):
                          "data-dir, dist-dir, and ../choice_sets)")
     ap.add_argument("--ee-window", choices=("auto", "peak", "widened"),
                     default="auto",
-                    help="EE departure window: auto = 960-1080 when "
+                    help="EE departure window: auto = 900-1080 when "
                          "warmup agents were requested else 1020-1080; "
-                         "peak = 1020-1080; widened = 960-1080 "
+                         "peak = 1020-1080; widened = 900-1080 "
                          "(requires the simulation window widened "
-                         "to 960)")
+                         "to 900)")
     ap.add_argument("--n-warmup", type=int, default=0,
                     help="warmup agents (departures 960-1019)")
     ap.add_argument("--warmup-enroute-only", action="store_true",

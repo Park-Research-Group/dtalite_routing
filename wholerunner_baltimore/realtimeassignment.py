@@ -707,7 +707,13 @@ def realtimeassignment_fast(
             nodes = [int(x) for x in path.split(';') if x.strip()]
             if len(nodes) < 2:
                 continue
-            if nodes[0] != origin or nodes[-1] != destination:
+            # Baltimore matches agents to routes by zone pair, so the
+            # route's first/last node ids are not the origin/destination
+            # values here. Only apply the endpoint test on Sioux Falls,
+            # where origin/destination are node ids.
+            if not netconfig.is_baltimore() and (
+                nodes[0] != origin or nodes[-1] != destination
+            ):
                 continue
             _needed_slots.add((row, col))
     if not _needed_slots:
@@ -1048,7 +1054,7 @@ def realtimeassignment_fast(
             if len(nodes) < 2:
                 continue
 
-            if (
+            if not netconfig.is_baltimore() and (
                 nodes[0] != origin or
                 nodes[-1] != destination
             ):

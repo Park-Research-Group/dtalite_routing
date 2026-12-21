@@ -40,6 +40,9 @@ Usage:
   python wholerunner.py --seed 42                 # single seed, all tests
   python wholerunner.py                            # all 10 default seeds
   python wholerunner.py --tests 1                  # Test 1 only
+  python wholerunner.py --tests 1 --only-jobs t1-proposed,t1-rt1,t1-rt10
+      # only those system jobs; other method dirs + their summary
+      # rows in --results-dir are preserved (e.g. a calibration UE)
   python wholerunner.py --tests 1,3 --levels 20000,50000
   python wholerunner.py --tests 2 --skip-aggregation
   python wholerunner.py --data-dir DTALite_Files --results-dir results
@@ -969,7 +972,7 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
     if demand_window_start is not None:
         # Agents depart before 1020 (warmup, or EE drawn over the
         # widened window): the demand file's loading window must
-        # start at 960 too, matching the widened DTASettings window
+        # start at 900 too, matching the widened DTASettings window
         # above. (The converter writes 1020-1080; without this the
         # agents departing 960-1019 are never loaded.)
         if HERE not in sys.path:
@@ -1025,7 +1028,7 @@ def _level_needs_960_window(info):
     the file:
 
     - Warmup agents actually written depart 960-1019 by construction.
-    - EE agents depart uniformly over 960-1080 whenever warmup was
+    - EE agents depart uniformly over 900-1080 whenever warmup was
       *requested*, because agent_generation keys its widened EE
       window off n_warmup > 0 and this runner never overrides that
       choice. The still-en-route filter runs after EE generation and
@@ -1058,12 +1061,12 @@ def baltimore_settings_overrides(network, scale_factor=1.0, warmup=False,
     departures before 1020 (warmup=True, decided by
     _level_needs_960_window -- warmup in the file, or EE drawn over
     the widened window even if the filter dropped all the warmup),
-    the simulation window is widened to start at 960: the converter
+    the simulation window is widened to start at 900: the converter
     writes simulation_start_time_in_min=1020 and
     demand_loading_start_time_in_min=1020 (Halbert used 900-1200), but
     warmup departs 960-1019, so without this DTALite never loads the
     warmup agents and exits early with empty output -- the same failure
-    the EE 960-1080 departures caused in Test 2. Runs with no warmup
+    the EE 900-1080 departures caused in Test 2. Runs with no warmup
     requested keep the 1020 window, since their EE departures stay in
     the peak hour too. The reaction window
     (netconfig TIME_START=1020, 60 periods) is unchanged -- it still
@@ -1089,8 +1092,8 @@ def baltimore_settings_overrides(network, scale_factor=1.0, warmup=False,
     if scale_factor != 1.0:
         overrides["demand_capcaity_scaling_factor"] = "%.4f" % scale_factor
     if warmup:
-        overrides["simulation_start_time_in_min"] = 960
-        overrides["demand_loading_start_time_in_min"] = 960
+        overrides["simulation_start_time_in_min"] = 900
+        overrides["demand_loading_start_time_in_min"] = 900
     return overrides
 
 
@@ -3091,6 +3094,160 @@ def auto_clear_results(results_root, tests, levels):
             _clear_dir(os.path.join(results_root, "test%d" % t))
 
 
+
+# ----------------------------------------------------------------------
+# --only-jobs: run a subset of the system jobs into an existing results
+# folder without auto-clearing the jobs that are not rerun. Built for
+# reusing a calibration UE (results_cal_600k_ee/test1/ue) as the Test 1
+# UE guidance while Proposed/RT run into the same folder: the plain
+# auto-clear would delete test1/ wholesale, validation included.
+# Sweep jobs are rejected in v1 (their aggregation/dependency handling
+# assumes the full sweep); system jobs only.
+# ----------------------------------------------------------------------
+_ONLY_JOB_SUFFIXES = ("proposed", "rt1", "rt10", "ue")
+
+
+def parse_only_jobs(spec):
+    """'t1-proposed,t1-rt1' -> ['t1-proposed', 't1-rt1'].
+    Raises ValueError on empty/duplicate entries."""
+    keys = [k.strip() for k in (spec or "").split(",") if k.strip()]
+    if not keys:
+        raise ValueError("--only-jobs needs at least one job key, "
+                         "e.g. t1-proposed,t1-rt1,t1-rt10")
+    if len(set(keys)) != len(keys):
+        raise ValueError("--only-jobs has duplicate keys: %s" % spec)
+    return keys
+
+
+def expected_only_job_keys(tests, levels):
+    """System-job keys build_jobs will create for these tests/levels.
+    Lets main() reject a typo before agent generation, not after."""
+    keys = set()
+    if 1 in tests:
+        keys.update("t1-" + s for s in _ONLY_JOB_SUFFIXES)
+    if 3 in tests:
+        for lv in levels:
+            keys.update("t3-L%d-%s" % (lv, s)
+                        for s in _ONLY_JOB_SUFFIXES)
+    return keys
+
+
+def apply_only_jobs(jobs, extra, selected):
+    """Drop every job not in `selected` (in place, like calibration
+    mode). Raises ValueError -- before anything is cleared -- on an
+    unknown key, a sweep job, or an unsatisfied dependency."""
+    unknown = [k for k in selected if k not in jobs]
+    if unknown:
+        raise ValueError(
+            "--only-jobs: unknown job key(s) %s; available: %s"
+            % (", ".join(unknown), ", ".join(sorted(jobs))))
+    for k in selected:
+        job = jobs[k]
+        if job["collect"] not in ("proposed", "scenario"):
+            raise ValueError(
+                "--only-jobs: %s is a sweep job; v1 supports system "
+                "jobs only (proposed/rt1/rt10/ue)" % k)
+        if job.get("depends_on"):
+            raise ValueError(
+                "--only-jobs: %s depends on %s; run them together "
+                "without --only-jobs" % (k, job["depends_on"]))
+    for k in [k for k in jobs if k not in selected]:
+        jobs.pop(k, None)
+        JOB_KINDS.pop(k, None)
+        DISPLAY_LABELS.pop(k, None)
+        extra.discard(k)
+    log("--only-jobs: running only %s; every other job's results "
+        "dir and summary rows are preserved" % ", ".join(selected))
+
+
+def scoped_clear_results(results_root, jobs, seed):
+    """Auto-clear scoped to the selected jobs only.
+
+    Deletes/recreates just those jobs' method dirs, prunes just their
+    (seed, test, level, method, mpr="") rows from summary.csv, and
+    backs up summary.csv + manifest.txt first (timestamped copies in
+    the results root). Everything else -- notably a calibration
+    test1/ue and its summary row -- is left untouched. All validation
+    happens before the first deletion; a bad path or summary header
+    is fatal with nothing removed."""
+    root_abs = os.path.abspath(results_root)
+    targets = []
+    for key in sorted(jobs):
+        job = jobs[key]
+        out_abs = os.path.abspath(job["out_dir"])
+        rel = os.path.relpath(out_abs, root_abs).split(os.sep)
+        ok = (len(rel) == 2 and rel[0] == "test1"
+              and rel[1] == METHOD_DIRS.get(job["method"])) or \
+             (len(rel) == 3 and rel[0] == "test3"
+              and rel[1] == "level_%d" % job["level"]
+              and rel[2] == METHOD_DIRS.get(job["method"]))
+        if not ok or out_abs == root_abs:
+            print("ERROR: --only-jobs scoped clear refuses unexpected "
+                  "results path %s for job %s; nothing deleted"
+                  % (out_abs, key), file=sys.stderr)
+            sys.exit(1)
+        targets.append((key, out_abs))
+
+    summary_path = os.path.join(root_abs, "summary.csv")
+    kept_rows = None
+    if os.path.isfile(summary_path):
+        with open(summary_path, newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames != SUMMARY_COLUMNS:
+                print("ERROR: %s header %s does not match the pinned "
+                      "summary columns; refusing to prune it, "
+                      "nothing deleted"
+                      % (summary_path, reader.fieldnames),
+                      file=sys.stderr)
+                sys.exit(1)
+            rows = list(reader)
+        drop = set((str(seed), str(j["test"]), str(j["level"]),
+                    j["method"]) for j in jobs.values())
+        kept_rows = [r for r in rows
+                     if not ((r["seed"], r["test"], r["level"],
+                              r["method"]) in drop
+                             and (r["mpr"] or "") == "")]
+        log("--only-jobs: summary.csv %d rows, keeping %d "
+            "(pruning only the rerun jobs' rows)"
+            % (len(rows), len(kept_rows)))
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    for name in ("summary.csv", MANIFEST_NAME):
+        src_path = os.path.join(root_abs, name)
+        if os.path.isfile(src_path):
+            backup = os.path.join(
+                root_abs, "%s_pre_onlyjobs_%s%s"
+                % (os.path.splitext(name)[0], stamp,
+                   os.path.splitext(name)[1]))
+            shutil.copy2(src_path, backup)
+            log("--only-jobs: backed up %s -> %s" % (name, backup))
+
+    if kept_rows is not None:
+        tmp_path = summary_path + ".onlyjobs_tmp"
+        with open(tmp_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=SUMMARY_COLUMNS,
+                                    extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(kept_rows)
+        os.replace(tmp_path, summary_path)
+
+    for key, out_abs in targets:
+        if os.path.isdir(out_abs):
+            try:
+                shutil.rmtree(out_abs)
+            except OSError as e:
+                print("ERROR: scoped clear failed to remove %s: %s"
+                      % (out_abs, e), file=sys.stderr)
+                sys.exit(1)
+            log("Scoped clear: removed %s (%s)" % (out_abs, key))
+        elif os.path.lexists(out_abs):
+            os.remove(out_abs)
+            log("Scoped clear: removed file %s (%s)" % (out_abs, key))
+        else:
+            log("Scoped clear: %s did not exist, nothing to remove"
+                % out_abs)
+        os.makedirs(out_abs, exist_ok=True)
+
 # ----------------------------------------------------------------------
 # Multiseed driver
 # ----------------------------------------------------------------------
@@ -3460,7 +3617,7 @@ def parse_args(argv=None):
     ap.add_argument("--ee-agents", type=int, default=0,
                     help="EE agents per level in parametric mode "
                          "(default: 0). Fixed across levels; departures "
-                         "uniform 960-1080 when warmup was requested "
+                         "uniform 900-1080 when warmup was requested "
                          "(the sandbox windows widen to match, even if "
                          "the still-en-route filter drops all the "
                          "warmup), else 1020-1080.")
@@ -3497,6 +3654,17 @@ def parse_args(argv=None):
                     help="test (default): the full Test 1 battery. "
                          "calibration: run ONLY the UE job (the UE-only "
                          "validation / GEH sweep path).")
+    ap.add_argument("--only-jobs", default=None,
+                    help="run only these comma-separated system jobs "
+                         "(e.g. t1-proposed,t1-rt1,t1-rt10) into "
+                         "--results-dir, preserving every other "
+                         "method dir and its summary.csv rows -- the "
+                         "path for adding Proposed/RT to a folder "
+                         "whose calibration UE must survive. Tests 1 "
+                         "and 3 system jobs only; not with --mode "
+                         "calibration or Tests 2/4. Default: all jobs "
+                         "for the selected tests, auto-cleared as "
+                         "before.")
     ap.add_argument("--dist-dir", default=None,
                     help="folder with the OD distribution and departure "
                          "profile CSVs for parametric mode (default: the "
@@ -3712,6 +3880,30 @@ def main(argv=None):
             log("calibration mode: forcing tests=[1] (UE only); "
                 "--tests %s ignored" % tests)
         tests = [1]
+    only_jobs = None
+    if getattr(args, "only_jobs", None):
+        if args.mode == "calibration":
+            print("ERROR: --only-jobs cannot combine with --mode "
+                  "calibration (which already runs only t1-ue)",
+                  file=sys.stderr)
+            sys.exit(2)
+        if not set(tests) <= set((1, 3)):
+            print("ERROR: --only-jobs supports Tests 1 and 3 system "
+                  "jobs only; got --tests %s" % tests, file=sys.stderr)
+            sys.exit(2)
+        try:
+            only_jobs = parse_only_jobs(args.only_jobs)
+        except ValueError as e:
+            print("ERROR: %s" % e, file=sys.stderr)
+            sys.exit(2)
+        _expected = expected_only_job_keys(tests, levels)
+        _bad = [k for k in only_jobs if k not in _expected]
+        if _bad:
+            print("ERROR: --only-jobs: %s not among the system jobs "
+                  "for tests %s / levels %s (available: %s)"
+                  % (", ".join(_bad), tests, levels,
+                     ", ".join(sorted(_expected))), file=sys.stderr)
+            sys.exit(2)
     if args.network == "baltimore" and BASELINE_LEVEL not in levels:
         log("WARNING: --baseline-level %d is not one of the Test 3 levels "
             "%s -- Test 3 will not re-run the baseline level; pass "
@@ -3876,9 +4068,9 @@ def main(argv=None):
                 if n_warmup_actual == 0 and n_ee > 0 and n_warmup > 0:
                     log("level %d: the filter kept no warmup agents, "
                         "but the %d EE agents were drawn over "
-                        "960-1080 because warmup was requested, so "
+                        "900-1080 because warmup was requested, so "
                         "the simulation and demand windows still "
-                        "start at 960" % (lv, n_ee))
+                        "start at 900" % (lv, n_ee))
         except RuntimeError as e:
             print("ERROR: agent generation failed: %s" % e,
                   file=sys.stderr)
@@ -3927,6 +4119,13 @@ def main(argv=None):
             DISPLAY_LABELS.pop(_key, None)
         log("calibration mode: running only the UE job (t1-ue)")
 
+    if only_jobs:
+        try:
+            apply_only_jobs(jobs, extra, only_jobs)
+        except ValueError as e:
+            print("ERROR: %s" % e, file=sys.stderr)
+            sys.exit(2)
+
     # A dependency-only Test 1 UE job writes into test1/ue/, which
     # auto-clear (scoped to selected tests) would not clear. Clear
     # just that method dir: it is about to be rerun.
@@ -3942,7 +4141,10 @@ def main(argv=None):
     # tables. Placed AFTER the Test 4 prereq fold on purpose: clearing
     # before the fold would make test1_results_exist() false and turn
     # a bare --tests 4 analysis run into a full rerun.
-    auto_clear_results(results_root, tests, levels)
+    if only_jobs:
+        scoped_clear_results(results_root, jobs, args.seed)
+    else:
+        auto_clear_results(results_root, tests, levels)
 
     # Run manifest (start): rewritten at run end with outcomes.
     _run_started = time.time()
@@ -4024,7 +4226,7 @@ def main(argv=None):
     def _needs_960_window(level):
         # True when this level can hold departures before 1020:
         # warmup in the file, or EE agents drawn over the widened
-        # 960-1080 window because warmup was requested, even if the
+        # 900-1080 window because warmup was requested, even if the
         # still-en-route filter then dropped every warmup agent (see
         # _level_needs_960_window). Parametric mode only; pool mode
         # has no warmup or EE injection. DTASettings and the demand
@@ -4041,9 +4243,9 @@ def main(argv=None):
             emissions=getattr(args, "emissions", False))
 
     def _window_start_for(level):
-        # Widen the demand window to 960 whenever departures can
+        # Widen the demand window to 900 whenever departures can
         # precede 1020; runs with no warmup requested keep 1020.
-        return 960 if _needs_960_window(level) else None
+        return 900 if _needs_960_window(level) else None
 
     try:
         for key, job in jobs.items():
