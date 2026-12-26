@@ -524,6 +524,12 @@ def write_input_agent(template_path, out_path, agent_col, path_col, paths):
         )
     id_col = names.index(agent_col.strip())
     path_idx = names.index(path_col.strip())
+    # DTALite rejects the whole agent file when from/to nodes do not
+    # match path endpoints; rewrite them with the path (Dec 21 2026).
+    from_idx = (names.index("from_origin_node_id")
+                if "from_origin_node_id" in names else None)
+    to_idx = (names.index("to_destination_node_id")
+              if "to_destination_node_id" in names else None)
     width = len(header)
 
     seen = set()
@@ -547,6 +553,10 @@ def write_input_agent(template_path, out_path, agent_col, path_col, paths):
         nodes = paths[aid]
         if nodes is not None:
             row[path_idx] = ";".join(str(n) for n in nodes) + ";"
+            if from_idx is not None and len(nodes) >= 1:
+                row[from_idx] = str(nodes[0])
+            if to_idx is not None and len(nodes) >= 1:
+                row[to_idx] = str(nodes[-1])
         out_rows.append(row[:width])
 
     with open(out_path, "w", newline="") as f:

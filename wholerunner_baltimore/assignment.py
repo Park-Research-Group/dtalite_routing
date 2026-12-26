@@ -2780,6 +2780,14 @@ def comassignment(
                 raise SystemExit
             if not is_background_agent(inputagent[_row][0]):
                 inputagent[_row][11] = str(_path)
+                # DTALite rejects the whole agent file when from/to
+                # nodes do not match path endpoints (distributed
+                # endpoints differ from template row; Dec 21 2026).
+                _nd = [x.strip() for x in str(_path).split(';')
+                       if x.strip()]
+                if len(_nd) >= 2:
+                    inputagent[_row][4] = _nd[0]
+                    inputagent[_row][5] = _nd[-1]
             # else: frozen background -- inputagent[_row][11]
             # keeps the given path. The row still joins
             # _all_phase_rows below, so DTALite simulates it

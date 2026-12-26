@@ -2674,6 +2674,10 @@ def comassignment(
                 _path = _path.flat[0]
                 raise SystemExit
             inputagent[_row][11] = str(_path)
+            _nd = [x.strip() for x in str(_path).split(';') if x.strip()]
+            if len(_nd) >= 2:
+                inputagent[_row][4] = _nd[0]
+                inputagent[_row][5] = _nd[-1]
         if os.path.exists("DTALite_Files/input_agent.csv"):
             os.remove("DTALite_Files/input_agent.csv")
         # The phase file holds the agents processed so far (all phases

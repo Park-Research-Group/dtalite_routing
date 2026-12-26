@@ -586,7 +586,7 @@ def _stream_csv(path):
     return fh, header, rows()
 
 
-def read_agent_observations(data_dir, od_routes):
+def read_agent_observations(data_dir, od_routes, fallback_dir=None):
     """Experienced travel times from the GUIDANCE run's output_agent.csv.
 
     Returns (observed, n_rows, n_unmatched) where observed maps
@@ -601,6 +601,12 @@ def read_agent_observations(data_dir, od_routes):
     stale-output discipline as read_link_times).
     """
     path = os.path.join(data_dir, AGENT_OUTPUT)
+    if not os.path.isfile(path) and fallback_dir:
+        # Reaction rerun after a failed DTALite call: the guidance
+        # outputs were preserved next to the guidance CSV (see main).
+        saved = os.path.join(fallback_dir, "guidance_" + AGENT_OUTPUT)
+        if os.path.isfile(saved):
+            path = saved
     if not os.path.isfile(path):
         fail("%s not found in %s -- run the guidance phase (DTALite) first"
              % (AGENT_OUTPUT, data_dir))
@@ -936,7 +942,7 @@ def tournament(od_idx, route_ids, wrow, dataset2, attr_cache, od_routes,
 def write_input_agent(template_path, out_path, actual):
     """Rewrite the demand template with per-agent actual paths.
 
-    Byte-identical to the template except for the path column (CRLF).
+    Template rows with path and endpoint columns rewritten (CRLF).
     actual maps agent_id -> node tuple. Fails fast if any template agent
     has no actual path.
     """
@@ -963,6 +969,17 @@ def write_input_agent(template_path, out_path, actual):
                      % template_path)
             id_col = names.index("agent_id")
             path_col = names.index("path_node_sequence")
+            # DTALite rejects the whole agent file at load when an
+            # agent's from/to nodes do not match its path endpoints
+            # (agent_generation._generate_group documents this; the
+            # Dec 21 Baltimore UE reaction died exactly this way --
+            # tournament winners carry distributed endpoints that
+            # differ from the template row's). Rewrite both endpoint
+            # columns from the actual path, as scenarios_ue does.
+            from_col = (names.index("from_origin_node_id")
+                        if "from_origin_node_id" in names else None)
+            to_col = (names.index("to_destination_node_id")
+                      if "to_destination_node_id" in names else None)
             width = len(header)
             folder = os.path.dirname(os.path.abspath(out_path))
             os.makedirs(folder, exist_ok=True)
@@ -983,6 +1000,10 @@ def write_input_agent(template_path, out_path, actual):
                     if aid not in actual:
                         fail("no actual route for agent_id %d" % aid)
                     row[path_col] = normalize_path(actual[aid])
+                    if from_col is not None:
+                        row[from_col] = str(actual[aid][0])
+                    if to_col is not None:
+                        row[to_col] = str(actual[aid][-1])
                     writer.writerow(row[:width])
         os.replace(tmp_path, out_path)
         tmp_path = None
@@ -1053,11 +1074,31 @@ def run_dtalite(data_dir, exe_override, timeout, engine=None):
         fail("DTALite timed out after %d s" % timeout)
     except OSError as exc:
         fail("could not launch DTALite (%s)" % exc)
+    # DTALite exit(0)s on input rejection, so rc=0 proves nothing and
+    # its stop message must not be discarded: keep the full output.
+    log_path = os.path.join(data_dir, "dtalite_reaction.log")
+    with open(log_path, "w", newline="") as lf:
+        lf.write(proc.stdout or "")
+        if proc.stderr:
+            lf.write("\n--- stderr ---\n" + proc.stderr)
+    tail = (proc.stderr or proc.stdout or "").strip().splitlines()
     if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or "").strip().splitlines()
         detail = tail[-1] if tail else "no output captured"
-        fail("DTALite exited with code %d: %s" % (proc.returncode, detail))
+        fail("DTALite exited with code %d: %s (log: %s)"
+             % (proc.returncode, detail, log_path))
     print("DTALite finished in %.0f s" % (time.time() - t0))
+    for name in (AGENT_OUTPUT, "output_LinkMOE.csv"):
+        p = os.path.join(data_dir, name)
+        empty = not os.path.isfile(p) or os.path.getsize(p) == 0
+        if not empty and name == AGENT_OUTPUT:
+            with open(p, "r", newline="") as fh:
+                next(fh, None)
+                empty = next(fh, None) is None  # header only: 0 agents
+        if empty:
+            detail = tail[-1] if tail else "no output captured"
+            fail("DTALite rc=0 but %s missing/empty -- agent file "
+                 "rejected at load? last DTALite line: %s (log: %s)"
+                 % (name, detail, log_path))
 
 
 def vehicle_hours(data_dir):
@@ -1220,7 +1261,8 @@ def main(argv=None):
                                               args.guidance_csv)
     print("loading guidance-run agent observations ...")
     observed, n_obs_rows, n_unmatched, n_obs_bg = read_agent_observations(
-        data_dir, od_routes)
+        data_dir, od_routes,
+        fallback_dir=os.path.dirname(os.path.abspath(args.guidance_csv)))
     print("loading guidance and agent ODs ...")
     guidance = read_guidance(args.guidance_csv)
     agent_ods, template_paths, departures, template_path = \
@@ -1364,12 +1406,8 @@ def main(argv=None):
     log_lines.append("wrote %s (%d agents)"
                      % (os.path.join(data_dir, AGENT_INPUT), n_agents))
 
-    print("running DTALite ...")
-    run_dtalite(data_dir, args.exe, args.timeout, args.engine)
-    log_lines.append("DTALite finished (rc=0)")
-
-    vh, per_agent_min, n_out, n_wu_c, n_ee_c = vehicle_hours(data_dir)
-
+    # Satisfaction/actual routes are known before DTALite runs; write
+    # them first so a DTALite failure cannot take them down too.
     os.makedirs(result_dir, exist_ok=True)
     actual_csv = os.path.join(result_dir, "actual_routes.csv")
     with open(actual_csv, "w", newline="") as f:
@@ -1378,6 +1416,24 @@ def main(argv=None):
             ["agent_id", "guidance_route", "actual_route", "satisfied"])
         writer.writerows(rows)
     log_lines.append("wrote %s (%d agents)" % (actual_csv, len(rows)))
+    # Preserve guidance outputs (rename, same volume) before the
+    # reaction DTALite call deletes/overwrites them, so this script
+    # can be rerun standalone after a reaction failure without
+    # redoing guidance. read_link_times already prefers
+    # guidance_LinkTDMOE.csv next to the guidance CSV.
+    for name, saved in ((AGENT_OUTPUT, "guidance_" + AGENT_OUTPUT),
+                        (LINK_TDMOE, GUIDANCE_LINK_TDMOE)):
+        src = os.path.join(data_dir, name)
+        dst = os.path.join(result_dir, saved)
+        if os.path.isfile(src) and not os.path.isfile(dst):
+            os.replace(src, dst)
+            print("preserved guidance %s -> %s" % (name, dst))
+
+    print("running DTALite ...")
+    run_dtalite(data_dir, args.exe, args.timeout, args.engine)
+    log_lines.append("DTALite finished (rc=0)")
+
+    vh, per_agent_min, n_out, n_wu_c, n_ee_c = vehicle_hours(data_dir)
 
     summary_path = os.path.join(result_dir, "reaction_summary.txt")
     lines = list(log_lines)

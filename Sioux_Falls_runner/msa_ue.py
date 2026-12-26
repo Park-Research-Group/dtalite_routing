@@ -1469,6 +1469,8 @@ def msa_ue(bigloop, p, p_fix, p_realtime, ue_routes_path, seed=1,
         _norm, _norm_nodes = normalize_route_path(_p_ue)
         if _norm is not None:
             inputagent[_row][11] = _norm
+            inputagent[_row][4] = _norm_nodes[0]
+            inputagent[_row][5] = _norm_nodes[-1]
         else:
             print(f"  [actual-validate] bigloop={bigloop} agent={inputagent[_row][0]}: "
                   f"predicted route invalid ({_p_ue!r}), keeping prior path", flush=True)

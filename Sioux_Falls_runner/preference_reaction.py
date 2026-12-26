@@ -763,6 +763,12 @@ def write_input_agent(template_path, out_path, actual):
         fail("column 'path_node_sequence' not found in %s" % template_path)
     id_col = names.index("agent_id")
     path_col = names.index("path_node_sequence")
+    # DTALite rejects the whole agent file when from/to nodes do not
+    # match path endpoints; rewrite them with the path (Dec 21 2026).
+    from_col = (names.index("from_origin_node_id")
+                if "from_origin_node_id" in names else None)
+    to_col = (names.index("to_destination_node_id")
+              if "to_destination_node_id" in names else None)
     width = len(header)
 
     out_rows = []
@@ -776,6 +782,10 @@ def write_input_agent(template_path, out_path, actual):
         if aid not in actual:
             fail("no actual route for agent_id %d" % aid)
         row[path_col] = normalize_path(actual[aid])
+        if from_col is not None:
+            row[from_col] = str(actual[aid][0])
+        if to_col is not None:
+            row[to_col] = str(actual[aid][-1])
         out_rows.append(row[:width])
 
     with open(out_path, "w", newline="") as f:

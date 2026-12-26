@@ -815,7 +815,21 @@ def _run(args, data_dir, result_dir, log, t_start):
         df = template.drop(columns=[c for c in template.columns
                                     if str(c).startswith("Unnamed:")],
                            errors="ignore").copy()
-        df[path_col] = pd.Series(path_strings(), index=df.index)
+        _paths = path_strings()
+        df[path_col] = pd.Series(_paths, index=df.index)
+        # DTALite rejects the whole agent file when from/to nodes do
+        # not match path endpoints; rewrite them with the path.
+        _lowered = {str(c).strip().lower(): c for c in df.columns}
+        _nodes = [[x.strip() for x in str(p).split(";") if x.strip()]
+                  for p in _paths]
+        for _name, _pos in (("from_origin_node_id", 0),
+                            ("to_destination_node_id", -1)):
+            _col = _lowered.get(_name)
+            if _col is not None:
+                _old = df[_col].tolist()
+                df[_col] = pd.Series(
+                    [_n[_pos] if _n else _old[i]
+                     for i, _n in enumerate(_nodes)], index=df.index)
         df.to_csv(data_dir / "input_agent.csv", index=False, lineterminator="\r\n")
 
     write_input()
