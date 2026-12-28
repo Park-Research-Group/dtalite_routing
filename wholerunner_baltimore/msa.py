@@ -44,13 +44,27 @@ except ImportError:
             """
             for _name in ("output_agent.csv", "output_LinkTDMOE.csv"):
                 _path = os.path.join("DTALite_Files", _name)
-                if (not os.path.exists(_path)) or os.path.getsize(_path) == 0:
+                _has_row = False
+                if os.path.exists(_path) and os.path.getsize(_path) > 0:
+                    with open(_path, "rb") as _fh:
+                        if _fh.readline().strip():
+                            for _line in _fh:
+                                if _line.strip().strip(b","):
+                                    _has_row = True
+                                    break
+                if not _has_row:
                     raise RuntimeError(
-                        "DTALite wrote an empty %s after %s. The exe exits 0 even "
-                        "when it stops mid-assignment, so this means the run stopped "
-                        "early -- see %s for the exe's own stop message."
+                        "DTALite wrote an empty/header-only %s after %s. The "
+                        "exe exits 0 even when it stops mid-assignment, so "
+                        "this means the run stopped early -- see %s for the "
+                        "exe's own stop message."
                         % (_name, label, log_path)
                     )
+                if since is not None and \
+                        os.path.getmtime(_path) < since - 2:
+                    raise RuntimeError(
+                        "DTALite left a stale %s after %s (mtime predates "
+                        "the call) -- see %s." % (_name, label, log_path))
 
 
     def clear_stale_outputs(data_dir="DTALite_Files"):
@@ -58,8 +72,12 @@ except ImportError:
         for _p in _glob.glob(os.path.join(data_dir, "output_*.csv")):
             try:
                 os.remove(_p)
-            except OSError:
-                pass
+            except FileNotFoundError:
+                continue
+            except OSError as _exc:
+                raise OSError(
+                    "could not delete stale DTALite output %s: %s; "
+                    "refusing to run" % (_p, _exc))
     def run_dtalite_call(cmd, cwd=None, timeout=None, stdout=None,
                          stderr=None, phase="dtalite", iteration=None):
         # Fallback without progress.py: direct child only. On timeout
@@ -712,6 +730,24 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
         _wdf = pd.read_csv('DTALite_Files/agent_weights.csv')
         _pref_by_agent = dict(zip(_wdf['agent_id'].astype(str),
                                   _wdf['pref'].astype(int)))
+        # Pref coverage (fixB certain): background agents may have no
+        # pref (placeholder 1, never tournamented), but an internal
+        # agent silently defaulting to pref 1 prices it with the
+        # wrong person's preferences.
+        _missing_pref = [int(_aid) for _aid in temp_agent_data['agent_id']
+                         if int(_aid) < BACKGROUND_ID_MIN
+                         and str(_aid) not in _pref_by_agent]
+        if _missing_pref:
+            raise ValueError(
+                "%d internal agent(s) missing from agent_weights.csv, "
+                "e.g. %s" % (len(_missing_pref), _missing_pref[:5]))
+        _bad_pref = [(int(_aid), _pref_by_agent[str(_aid)])
+                     for _aid in temp_agent_data['agent_id']
+                     if int(_aid) < BACKGROUND_ID_MIN
+                     and _pref_by_agent.get(str(_aid), 1) < 1]
+        if _bad_pref:
+            raise ValueError(
+                "internal agent(s) with pref < 1, e.g. %s" % (_bad_pref[:5],))
         user = np.array([
             [int(_aid), _pref_by_agent.get(str(_aid), 1)]
             for _aid in temp_agent_data['agent_id']
@@ -745,13 +781,10 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
 
 
 
-    # Extract only the numeric columns needed. np.asarray(inputagent)
-    # would build a fixed-width unicode array sized by the longest
-    # path_node_sequence string (~8k chars x 15 cols x 1.07M rows
-    # = 485 GiB on Baltimore) and die before iteration 1.
-    a0[:, 0] = [float(_r[6]) for _r in inputagent]
-    a0[:, 1] = [float(_r[4]) for _r in inputagent]
-    a0[:, 2] = [float(_r[5]) for _r in inputagent]
+    _ia = np.asarray(inputagent)
+    a0[:, 0] = _ia[:, 6]
+    a0[:, 1] = _ia[:, 4]
+    a0[:, 2] = _ia[:, 5]
 
 
 

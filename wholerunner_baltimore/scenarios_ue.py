@@ -618,9 +618,48 @@ def dtalite_command(data_dir, exe_override, log):
                   "(need ./DTALite, or DTALite.exe plus wine)" % data_dir)
 
 
+def _csv_has_data_row(path):
+    """True when a CSV holds a non-blank line after its header."""
+    try:
+        with open(path, "rb") as f:
+            if not f.readline().strip():
+                return False
+            for line in f:
+                if line.strip().strip(b","):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _verify_outputs(data_dir, since, engine_label):
+    """Fail unless output_agent.csv and output_LinkTDMOE.csv hold
+    data rows from this call. DTALite exits 0 on input rejection /
+    mid-assignment stops, leaving header-only files that existence
+    checks (the old `refreshed` test) counted as success; a
+    header-only output must fail the job here, not flow into the MSA
+    as zero link times / zero vehicle-hours. Returns the refreshed
+    list (watched outputs holding data rows)."""
+    for name in ("output_agent.csv", "output_LinkTDMOE.csv"):
+        p = data_dir / name
+        if not _csv_has_data_row(str(p)):
+            raise UEError(
+                "%s exited 0 but %s is missing/header-only; the agent "
+                "file was likely rejected at load or the run stopped "
+                "early" % (engine_label, p))
+        if since is not None and p.stat().st_mtime < since - 2:
+            raise UEError(
+                "%s exited 0 but %s is stale (predates the call); it "
+                "did not refresh its outputs" % (engine_label, p))
+    return [name for name in STALE_OUTPUTS
+            if _csv_has_data_row(str(data_dir / name))]
+
+
 def run_dtalite(data_dir, exe_override, timeout_s, log, engine=None,
                 iteration=None):
-    if _engine_mod.resolve(engine) == "pysim":
+    _engine = _engine_mod.resolve(engine)
+    cmd = None
+    if _engine == "pysim":
         try:
             _engine_mod.pysim_command(data_dir)
         except RuntimeError as exc:
@@ -629,13 +668,23 @@ def run_dtalite(data_dir, exe_override, timeout_s, log, engine=None,
             raise UEError(
                 "--exe is a DTALite executable override and cannot be "
                 "combined with --engine pysim")
+    else:
+        # Resolve the executable BEFORE deleting stale outputs, so a
+        # missing-exe run cannot destroy prior outputs and then raise.
+        cmd = dtalite_command(data_dir, exe_override, log)
     # Freshness discipline (from build B): delete stale outputs before each
     # run so nothing below can mistake a previous iteration's files for new.
+    # A file that cannot be deleted is fatal for the same reason.
     for name in STALE_OUTPUTS:
         p = data_dir / name
-        if p.exists():
+        try:
             p.unlink()
-    _engine = _engine_mod.resolve(engine)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise UEError(
+                "could not delete stale output %s: %s; refusing to run"
+                % (p, exc))
     if _engine == "pysim":
         log("running PySim (%s) ..." % " ".join(
             _engine_mod.pysim_command(data_dir)))
@@ -646,11 +695,7 @@ def run_dtalite(data_dir, exe_override, timeout_s, log, engine=None,
         except RuntimeError as exc:
             raise UEError(str(exc))
         log("PySim finished in %.0f s" % (time.time() - t0))
-        refreshed = [name for name in STALE_OUTPUTS if (data_dir / name).exists()]
-        if not refreshed:
-            log("warning: PySim wrote none of the watched outputs")
-        return refreshed
-    cmd = dtalite_command(data_dir, exe_override, log)
+        return _verify_outputs(data_dir, t0, "PySim")
     log("running DTALite (%s) ..." % " ".join(cmd))
     t0 = time.time()
     try:
@@ -667,10 +712,7 @@ def run_dtalite(data_dir, exe_override, timeout_s, log, engine=None,
         detail = tail[-1] if tail else "no output captured"
         raise UEError("DTALite exited with code %d: %s" % (proc.returncode, detail))
     log("DTALite finished in %.0f s" % (time.time() - t0))
-    refreshed = [name for name in STALE_OUTPUTS if (data_dir / name).exists()]
-    if not refreshed:
-        log("warning: DTALite wrote none of the watched outputs")
-    return refreshed
+    return _verify_outputs(data_dir, t0, "DTALite")
 
 
 # Reaction window (minutes after midnight): link times for the UE

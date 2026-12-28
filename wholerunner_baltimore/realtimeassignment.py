@@ -8,7 +8,44 @@ from traveltimecal import (
     traveltimecal_fast,
     traveltimecal_fastv2,
     calculate_path_result_guarded,
+    build_td_bin_index,
 )
+
+def _ojvalue_dataset2(diff, wrow, meanstd2, intercept=0.0):
+    """Dataset-2 standardized tournament value (fixB comprehensive).
+
+    meanstd2's std row has a zero at index 3 (fuel cost): the old
+    (diff-mean)/0 produced inf (or NaN for 0/0), so the fuel term --
+    with a nonzero mean -- decided or poisoned every dataset-2
+    comparison regardless of the other attributes. A zero-std
+    attribute carries no standardization scale, so its term is
+    dropped (contributes 0) instead of dividing by zero."""
+    diff = np.asarray(diff, dtype=float)
+    means = np.asarray(meanstd2[0, :], dtype=float)
+    stds = np.asarray(meanstd2[1, :], dtype=float)
+    bscale = np.zeros_like(diff)
+    nz = stds != 0
+    bscale[nz] = (diff[nz] - means[nz]) / stds[nz]
+    return float(np.sum(bscale * np.asarray(wrow, dtype=float)) + intercept)
+
+
+def _choice_from_ojvalue(ojvalue):
+    """Tournament choice by sign: 0 (challenger) iff ojvalue < 0.
+
+    For finite ojvalue this is exactly abs(oj-1) > abs(oj+1). The
+    sign form also decides +-inf correctly; NaN (poisoned attributes
+    upstream) keeps the champion (choice 1) instead of the old
+    abs() comparison's accidental outcome."""
+    return 0 if ojvalue < 0 else 1
+
+
+def _canon_path_key(path):
+    """Canonical "1;2;3;" key for any spelling of the same nodes."""
+    nodes = _normalize_nodes(path)
+    if nodes is None:
+        return str(path).strip() if isinstance(path, str) else path
+    return ";".join(str(n) for n in nodes) + ";"
+
 
 def _normalize_nodes(path):
     """Return the node tuple for a choiceset/output path string, or None."""
@@ -217,22 +254,35 @@ def comrealtimeassignment(
     grouped_observations = {}
     if outer_itr != 1:
         T = pd.read_csv("DTALite_Files/output_agent.csv")
-        n_rows = min(len(S), len(T))
-        # MATLAB: agent_tt = T{:,13} (travel time), agentpath = T{:,30}.
-        out_tt = pd.to_numeric(
-            T.iloc[:n_rows, 12], errors="coerce"
-        ).to_numpy(dtype=float)
-        out_paths = T.iloc[:n_rows, 29].astype(object).to_numpy()
-        in_dep = agent_dep_all[:n_rows]
-        # Key: raw path string -> list of (input_departure, travel_time)
-        for p_str, tt_val, dep_val in zip(out_paths, out_tt, in_dep):
-            if not np.isfinite(tt_val) or not np.isfinite(dep_val):
+        # Join output rows to input departures ON AGENT_ID (fixB
+        # comprehensive): row-position alignment silently pairs an
+        # agent's travel time with another agent's departure whenever
+        # DTALite drops or reorders rows.
+        _dep_by_id = {}
+        for _aid, _dep in zip(agent_id_all, agent_dep_all):
+            try:
+                _dep_by_id[int(float(_aid))] = float(_dep)
+            except (TypeError, ValueError):
                 continue
-            raw = str(p_str).strip() if isinstance(p_str, str) else str(p_str)
-            if not raw:
+        out_ids = pd.to_numeric(T.iloc[:, 0], errors="coerce").to_numpy(dtype=float)
+        out_tt = pd.to_numeric(T.iloc[:, 12], errors="coerce").to_numpy(dtype=float)
+        out_paths = T.iloc[:, 29].astype(object).to_numpy()
+        _n_unmatched = 0
+        for aid_val, p_str, tt_val in zip(out_ids, out_paths, out_tt):
+            if not np.isfinite(tt_val) or not np.isfinite(aid_val):
                 continue
-            grouped_observations.setdefault(raw, []).append(
+            dep_val = _dep_by_id.get(int(aid_val))
+            if dep_val is None or not np.isfinite(dep_val):
+                _n_unmatched += 1
+                continue
+            key = _canon_path_key(p_str)
+            if not key:
+                continue
+            grouped_observations.setdefault(key, []).append(
                 (float(dep_val), float(tt_val)))
+        if _n_unmatched:
+            print("comrealtimeassignment: %d output_agent row(s) with "
+                  "no input agent_id skipped" % _n_unmatched, flush=True)
 
     # --------------------------------------------------
     # TD-link table
@@ -269,31 +319,25 @@ def comrealtimeassignment(
     link_len = {}
     for row in length:
         if np.all(np.isfinite(row[:4])):
-            link_len[(int(row[0]), int(row[1]))] = float(row[2])
+            # Duplicate directed link: first row wins.
+            link_len.setdefault((int(row[0]), int(row[1])),
+                                float(row[2]))
 
     # Dict lookups for calculate_path_result_guarded (shared with
     # realtimeassignment_fast): (minute, from, to) -> travel time and
     # (from, to) -> (length, speed limit). Same tables, same layouts.
-    tdlink_map = {
-        (
-            int(row[2]),
-            int(row[0]),
-            int(row[1]),
-        ): float(row[3])
-        for row in TDlink
-        if np.all(np.isfinite(row[:4]))
-    }
-    length_map = {
-        (
-            int(row[0]),
-            int(row[1]),
-        ): (
-            float(row[2]),
-            float(row[3]),
-        )
-        for row in length
-        if np.all(np.isfinite(row[:4]))
-    }
+    tdlink_map = {}
+    for row in TDlink:
+        if np.all(np.isfinite(row[:4])):
+            tdlink_map.setdefault(
+                (int(row[2]), int(row[0]), int(row[1])), float(row[3]))
+    length_map = {}
+    for row in length:
+        if np.all(np.isfinite(row[:4])):
+            # Duplicate directed link: first row wins.
+            length_map.setdefault((int(row[0]), int(row[1])),
+                                  (float(row[2]), float(row[3])))
+    td_bin_index = build_td_bin_index(tdlink_map)
     # Results are valid only for this call's TDlink table.
     path_result_cache = {}
 
@@ -339,7 +383,7 @@ def comrealtimeassignment(
         if outer_itr != 1:
             # MATLAB: agents on this exact (raw string) path departing at
             # floor(departure) == (k+359); tt = mean, pltt = max.
-            cands = grouped_observations.get(str(path).strip())
+            cands = grouped_observations.get(_canon_path_key(path))
             if cands:
                 vals = np.array([
                     tt for dep, tt in cands
@@ -351,7 +395,7 @@ def comrealtimeassignment(
         if observed is None:
             tt_val, fc_val = calculate_path_result_guarded(
                 nodes, timestamp, length_map, tdlink_map, gas,
-                path_result_cache,
+                path_result_cache, td_bin_index=td_bin_index,
             )
             tt[(od_idx, route_idx)] = tt_val
             pltt[(od_idx, route_idx)] = tt_val
@@ -361,7 +405,7 @@ def comrealtimeassignment(
             pltt[(od_idx, route_idx)] = float(np.max(observed))
             _, fc_val = calculate_path_result_guarded(
                 nodes, timestamp, length_map, tdlink_map, gas,
-                path_result_cache,
+                path_result_cache, td_bin_index=td_bin_index,
             )
             fuelcost[(od_idx, route_idx)] = fc_val
 
@@ -395,11 +439,11 @@ def comrealtimeassignment(
         # so index by s_row, not agent_id (Baltimore IDs are not
         # row indices; agent_id indexing would IndexError here).
         pref = int(user[s_row, 1])
-        if pref < 1:
+        if pref < 1 or pref > len(weights):
             raise ValueError(
-                f"preference id {pref} for agent {agent_id} is below 1; "
-                "weights rows are 1-based, so weights[pref - 1] would "
-                "silently wrap to the last row"
+                f"preference id {pref} for agent {agent_id} outside "
+                f"1..{len(weights)} (weights rows); weights[pref - 1] "
+                "would silently wrap or raise a bare IndexError"
             )
         wrow = weights[pref - 1, :5]
         dataset2 = pref >= 16650
@@ -419,13 +463,11 @@ def comrealtimeassignment(
                 choice = 1
             else:
                 if dataset2:
-                    bscale = (diff - meanstd2[0, :]) / meanstd2[1, :]
+                    ojvalue = _ojvalue_dataset2(diff, wrow, meanstd2)
                 else:
-                    bscale = diff
-                # No intercept: "real weights don't have intercept".
-                ojvalue = float(np.sum(bscale * wrow))
-
-                choice = 0 if abs(ojvalue - 1) > abs(ojvalue + 1) else 1
+                    # No intercept: "real weights don't have intercept".
+                    ojvalue = float(np.sum(diff * wrow))
+                choice = _choice_from_ojvalue(ojvalue)
 
             if choice != 1:
                 b1 = b0
@@ -776,7 +818,7 @@ def realtimeassignment_fast(
                 continue
             if not isinstance(path, str):
                 path = str(path)
-            raw_path = path.strip()
+            raw_path = _canon_path_key(path)
             if not raw_path:
                 continue
             aid = int(output_id)
@@ -825,15 +867,11 @@ def realtimeassignment_fast(
     # 1 = to node
     # 2 = time period
     # 3 = travel time
-    tdlink_map = {
-        (
-            int(row[2]),
-            int(row[0]),
-            int(row[1]),
-        ): float(row[3])
-        for row in TDlink
-        if np.all(np.isfinite(row[:4]))
-    }
+    tdlink_map = {}
+    for row in TDlink:
+        if np.all(np.isfinite(row[:4])):
+            tdlink_map.setdefault(
+                (int(row[2]), int(row[0]), int(row[1])), float(row[3]))
 
     # ---------------------------------------------------------
     # Read static link information
@@ -851,18 +889,14 @@ def realtimeassignment_fast(
 
     length_data = link_df.to_numpy(dtype=float)
 
-    length_map = {
-        (
-            int(row[0]),
-            int(row[1]),
-        ): (
-            float(row[2]),
-            float(row[3]),
-        )
-        for row in length_data
-        if np.all(np.isfinite(row[:4]))
-    }
+    length_map = {}
+    for row in length_data:
+        if np.all(np.isfinite(row[:4])):
+            # Duplicate directed link: first row wins.
+            length_map.setdefault((int(row[0]), int(row[1])),
+                                  (float(row[2]), float(row[3])))
 
+    td_bin_index = build_td_bin_index(tdlink_map)
     # Results are valid only for the current TDlink table, so this
     # cache is deliberately local to the function call.
     path_result_cache = {}
@@ -964,7 +998,7 @@ def realtimeassignment_fast(
         _raw_path = choiceset[od_index, route_index]
         if not isinstance(_raw_path, str):
             _raw_path = str(_raw_path)
-        observed_result = path_observations.get(_raw_path.strip())
+        observed_result = path_observations.get(_canon_path_key(_raw_path))
 
         calculated_result = unique_route_results.get(path_nodes)
 
@@ -976,6 +1010,7 @@ def realtimeassignment_fast(
                 tdlink_map,
                 gas,
                 path_result_cache,
+                td_bin_index=td_bin_index,
             )
             unique_route_results[path_nodes] = calculated_result
 

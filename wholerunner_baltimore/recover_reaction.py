@@ -51,6 +51,105 @@ def norm(path):
     return ";".join(nodes) + ";" if nodes else ""
 
 
+def _csv_has_data_row(path):
+    try:
+        with open(path, "rb") as f:
+            if not f.readline().strip():
+                return False
+            for line in f:
+                if line.strip().strip(b","):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def assert_settings(data):
+    """Assert the sandbox DTASettings.txt is the one the recovered
+    run needs, before anything is patched or simulated: present, no
+    duplicate keys among the ones that matter, and a simulation /
+    demand-loading window covering 900-1080 (EE preload departs from
+    15:00=900; a 1020 window would silently never load those agents
+    and the recovered veh-hours would be for a different demand).
+    Keys absent from the file are reported, not assumed."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import dta_settings
+    path = os.path.join(data, "DTASettings.txt")
+    if not os.path.isfile(path):
+        fail("DTASettings.txt not found in %s" % data)
+    text, _ = dta_settings.read_settings(path)
+    values = {}
+    for key in ("simulation_start_time_in_min",
+                "demand_loading_start_time_in_min",
+                "simulation_end_time_in_min",
+                "demand_loading_end_time_in_min",
+                "output_emission_data",
+                "TDLinkMOE_aggregation_time_interval_in_min"):
+        try:
+            values[key] = dta_settings.get_value(text, key)
+        except ValueError as exc:
+            fail("%s (%s)" % (exc, path))
+    for key in ("simulation_start_time_in_min",
+                "demand_loading_start_time_in_min"):
+        raw = values[key]
+        if raw is None:
+            fail("%s missing from %s; cannot verify the loading "
+                 "window covers the 900 EE preload" % (key, path))
+        try:
+            start = float(raw)
+        except ValueError:
+            fail("%s=%r in %s is not numeric" % (key, raw, path))
+        if start > 900:
+            fail("%s=%s in %s starts after 900; EE/warmup agents "
+                 "departing from 900 would never load -- this is not "
+                 "the sandbox settings the chain ran with"
+                 % (key, raw, path))
+    for key in ("simulation_end_time_in_min",
+                "demand_loading_end_time_in_min"):
+        raw = values[key]
+        if raw is not None:
+            try:
+                end = float(raw)
+            except ValueError:
+                fail("%s=%r in %s is not numeric" % (key, raw, path))
+            if end < 1080:
+                fail("%s=%s in %s ends before 1080 (peak hour end)"
+                     % (key, raw, path))
+    print("settings ok: %s" % ", ".join(
+        "%s=%s" % kv for kv in values.items()))
+    return values
+
+
+def assert_no_duplicate_summary_row(results_dir, seed, level, method):
+    """Fail before patching/simulating when summary.csv already has
+    this job's row (a previous recovery/collect): appending a second
+    would double-count it in every aggregate. wholerunner's
+    append_summary_row refuses duplicates too; checking here avoids
+    redoing the DTALite run first."""
+    lock = os.path.join(os.path.abspath(results_dir),
+                        ".wholerunner.lock")
+    if os.path.isfile(lock):
+        with open(lock, encoding="utf-8", errors="replace") as f:
+            holder = f.read().strip()
+        fail("results dir %s is locked by a wholerunner run (%s); "
+             "recovering into it concurrently would interleave "
+             "summary.csv appends" % (results_dir, holder))
+    path = os.path.join(os.path.abspath(results_dir), "summary.csv")
+    if not os.path.isfile(path):
+        return
+    want = (str(seed), "1", str(level), str(method), "")
+    with open(path, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            have = tuple((row.get(k) or "").strip() for k in
+                         ("seed", "test", "level", "method", "mpr"))
+            if have == want:
+                fail("summary.csv already has a row for seed=%s test=1 "
+                     "level=%s method=%s (%s); this recovery appears "
+                     "already collected -- prune that row first if "
+                     "redoing it deliberately"
+                     % (seed, level, method, path))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--sandbox", required=True,
@@ -62,6 +161,14 @@ def main():
     ap.add_argument("--guidance-csv", default=None,
                     help="default <sandbox>/staging/ue_routes.csv")
     ap.add_argument("--check-only", action="store_true")
+    ap.add_argument("--timeout-s", type=float, default=None,
+                    help="DTALite timeout seconds (default: "
+                         "progress.dtalite_timeout(), 2 h Baltimore)")
+    ap.add_argument("--level", type=int, default=600000,
+                    help="summary.csv level for the collected row "
+                         "(default 600000, the Dec 21 chain)")
+    ap.add_argument("--method", default="ue",
+                    help="summary.csv method (default ue)")
     ap.add_argument("--skip-dtalite", action="store_true",
                     help="patch + actual_routes only (testing)")
     args = ap.parse_args()
@@ -76,12 +183,21 @@ def main():
               os.path.join(staging, "predicted_LinkMOE.csv")):
         if not os.path.isfile(p):
             fail("required file missing: %s" % p)
+    if not _csv_has_data_row(os.path.join(staging,
+                                          "predicted_LinkMOE.csv")):
+        fail("predicted_LinkMOE.csv in %s is header-only" % staging)
+    assert_settings(data)
+    if not args.check_only:
+        assert_no_duplicate_summary_row(args.results_dir, args.seed,
+                                        args.level, args.method)
 
     guidance = {}
     with open(guidance_csv, newline="") as f:
         for row in csv.DictReader(f):
-            guidance[int(float(row["agent_id"]))] = norm(
-                row["path_node_sequence"])
+            _aid = int(float(row["agent_id"]))
+            if _aid in guidance:
+                fail("duplicate agent_id %d in %s" % (_aid, guidance_csv))
+            guidance[_aid] = norm(row["path_node_sequence"])
     print("guidance routes: %d" % len(guidance))
 
     # Stream input_agent: count/patch endpoint mismatches, collect
@@ -161,14 +277,46 @@ def main():
     if not os.path.isfile(exe):
         fail("DTALite.exe not found in %s" % data)
     log_path = os.path.join(data, "dtalite_reaction_recovery.log")
-    print("running DTALite (log: %s) ..." % log_path)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import progress as _progress
+        timeout_s = (args.timeout_s if args.timeout_s is not None
+                     else _progress.dtalite_timeout())
+    except ImportError:
+        _progress = None
+        timeout_s = args.timeout_s if args.timeout_s is not None else 7200
+    print("running DTALite (log: %s, timeout %.0f s) ..."
+          % (log_path, timeout_s))
     t0 = time.time()
-    with open(log_path, "w") as lf:
-        proc = subprocess.run([exe], cwd=data, stdin=subprocess.DEVNULL,
-                              stdout=lf, stderr=subprocess.STDOUT)
-    print("DTALite rc=%d in %.0f s" % (proc.returncode,
-                                       time.time() - t0))
-    for name in ("output_agent.csv", "output_LinkMOE.csv"):
+    rc = 0
+    try:
+        with open(log_path, "w") as lf:
+            if _progress is not None:
+                # Owns the child tree: timeout/Ctrl+C kill DTALite
+                # and any grandchildren, stdin is DEVNULL.
+                _progress.run_dtalite_call(
+                    [exe], cwd=data, timeout=timeout_s, stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    phase="dtalite_reaction_recovery")
+            else:
+                proc = subprocess.run(
+                    [exe], cwd=data, stdin=subprocess.DEVNULL,
+                    stdout=lf, stderr=subprocess.STDOUT,
+                    timeout=timeout_s)
+                rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        fail("DTALite timed out after %.0f s (log: %s)"
+             % (timeout_s, log_path))
+    except subprocess.CalledProcessError as exc:
+        rc = exc.returncode
+    print("DTALite rc=%d in %.0f s" % (rc, time.time() - t0))
+    if rc != 0:
+        with open(log_path, errors="replace") as f:
+            tail = f.read().strip().splitlines()[-5:]
+        fail("DTALite exited with code %d; tail:\n%s"
+             % (rc, "\n".join(tail)))
+    for name in ("output_agent.csv", "output_LinkMOE.csv",
+                 "output_LinkTDMOE.csv"):
         p = os.path.join(data, name)
         rows = 0
         if os.path.isfile(p):
@@ -227,11 +375,15 @@ def main():
     job = {"key": "t1-%s" % args.method_dir,
            "out_dir": os.path.join(os.path.abspath(args.results_dir),
                                    "test1", args.method_dir),
-           "test": 1, "level": 600000, "method": "ue",
-           "started_at": None}
+           "test": 1, "level": args.level, "method": args.method,
+           "started_at": None, "expect_reaction": True}
     wholerunner.collect_scenario(job, sandbox,
                                  os.path.abspath(args.results_dir),
                                  args.seed)
+    if job.get("collect_status") == "partial":
+        fail("collected into %s but metrics are PARTIAL (see summary "
+             "row status); sandbox kept at %s"
+             % (job["out_dir"], sandbox))
     print("collected into %s; summary row appended" % job["out_dir"])
 
 

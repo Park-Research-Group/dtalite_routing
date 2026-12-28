@@ -11,7 +11,7 @@ import engine as _engine_mod
 warnings.filterwarnings("ignore", category=RuntimeWarning,
                          message="divide by zero*")
 try:
-    from progress import dtalite_kwargs as _dtalite_kw, kill_dtalite_leftovers, dtalite_timeout as _dtalite_timeout, check_dtalite_outputs
+    from progress import dtalite_kwargs as _dtalite_kw, kill_dtalite_leftovers, dtalite_timeout as _dtalite_timeout, check_dtalite_outputs, clear_stale_outputs
 except ImportError:
     def _dtalite_kw():
         return {}
@@ -30,7 +30,7 @@ except ImportError:
             return 7200 if netconfig.is_baltimore() else 900
         except Exception:
             return 900
-    def check_dtalite_outputs(label, log_path):
+    def check_dtalite_outputs(label, log_path, since=None):
             """Fail loud when DTALite exits 0 but leaves empty outputs.
             DTALite's g_ProgramStop() exits 0 mid-assignment, so a zero exit
             code does NOT mean the run completed: the step-0 truncation leaves
@@ -40,13 +40,38 @@ except ImportError:
             """
             for _name in ("output_agent.csv", "output_LinkTDMOE.csv"):
                 _path = os.path.join("DTALite_Files", _name)
-                if (not os.path.exists(_path)) or os.path.getsize(_path) == 0:
+                _has_row = False
+                if os.path.exists(_path) and os.path.getsize(_path) > 0:
+                    with open(_path, "rb") as _fh:
+                        if _fh.readline().strip():
+                            for _line in _fh:
+                                if _line.strip().strip(b","):
+                                    _has_row = True
+                                    break
+                if not _has_row:
                     raise RuntimeError(
-                        "DTALite wrote an empty %s after %s. The exe exits 0 even "
-                        "when it stops mid-assignment, so this means the run stopped "
-                        "early -- see %s for the exe's own stop message."
+                        "DTALite wrote an empty/header-only %s after %s. The "
+                        "exe exits 0 even when it stops mid-assignment, so "
+                        "this means the run stopped early -- see %s for the "
+                        "exe's own stop message."
                         % (_name, label, log_path)
                     )
+                if since is not None and \
+                        os.path.getmtime(_path) < since - 2:
+                    raise RuntimeError(
+                        "DTALite left a stale %s after %s (mtime predates "
+                        "the call) -- see %s." % (_name, label, log_path))
+    def clear_stale_outputs(data_dir="DTALite_Files"):
+        import glob as _glob
+        for _p in _glob.glob(os.path.join(data_dir, "output_*.csv")):
+            try:
+                os.remove(_p)
+            except FileNotFoundError:
+                continue
+            except OSError as _exc:
+                raise OSError(
+                    "could not delete stale DTALite output %s: %s; "
+                    "refusing to run" % (_p, _exc))
 
 import pandas as pd
 
@@ -64,7 +89,7 @@ import csv
 
 import os
 
-from traveltimecal import traveltimecal, traveltimecal_fast, traveltimecal_fastv2
+from traveltimecal import traveltimecal, traveltimecal_fast, traveltimecal_fastv2, td_hit_stats
 
 from realtimeassignment import comrealtimeassignment, realtimeassignment_fast
 
@@ -237,6 +262,99 @@ def count_agent_bands(agent_ids):
         else:
             n_int += 1
     return n_int, n_ee, n_wu
+
+
+# Pricing/tournament counters (fixB certain): non-finite observed
+# travel times filtered out of route pricing, non-finite prices,
+# agents with no available route, non-finite tournament values.
+# Counting and filtering poisoned values only; finite inputs price
+# and tournament exactly as before.
+PRICING_COUNTERS = {"nonfinite_observed": 0, "nonfinite_price": 0,
+                    "available_zero": 0, "nonfinite_ojvalue": 0}
+
+
+def _finite_observed(values):
+    """Observed travel times with NaN/inf removed (counted)."""
+    arr = np.asarray(values, dtype=float)
+    finite = arr[np.isfinite(arr)]
+    PRICING_COUNTERS["nonfinite_observed"] += int(arr.size - finite.size)
+    return finite
+
+
+def _check_price(tt_val, fc_val, where):
+    if not (np.isfinite(tt_val) and np.isfinite(fc_val)):
+        PRICING_COUNTERS["nonfinite_price"] += 1
+        raise RuntimeError(
+            "non-finite route price at %s: tt=%r fuel=%r; refusing to "
+            "tournament on poisoned attributes" % (where, tt_val, fc_val))
+    return tt_val, fc_val
+
+
+def _pref_uid(user, i, weights):
+    """0-based weights row for agent row i, bounds-checked.
+
+    pref is 1-based; pref=0 used to wrap to the last weights row and
+    pref>len(weights) raised a bare IndexError mid-tournament."""
+    pref = int(user[i, 1])
+    if pref < 1 or pref > len(weights):
+        raise ValueError(
+            "preference id %d for agent row %d outside 1..%d "
+            "(weights rows)" % (pref, i, len(weights)))
+    return pref - 1
+
+
+def _assert_id_alignment(ids, inputagent, label):
+    """Agent IDs in a DTALite output must align with the input rows.
+
+    Pricing joins output rows to input rows by position (agentOD and
+    user are row-indexed), so a reordered/short output silently prices
+    one agent with another's observations. Fail instead."""
+    expected = [int(float(r[0])) for r in inputagent]
+    got = [int(float(v)) for v in ids]
+    if got != expected:
+        n_common = min(len(got), len(expected))
+        first = next((k for k in range(n_common)
+                      if got[k] != expected[k]), n_common)
+        raise RuntimeError(
+            "%s agent IDs do not align with inputagent: %d output "
+            "rows vs %d input rows, first mismatch at row %d "
+            "(output %s vs input %s)"
+            % (label, len(got), len(expected), first,
+               got[first] if first < len(got) else None,
+               expected[first] if first < len(expected) else None))
+
+
+def _log_pricing_counters(where):
+    print("  [pricing] %s counters=%s td=%s"
+          % (where, dict(PRICING_COUNTERS), td_hit_stats()), flush=True)
+
+
+def _ojvalue_dataset2(diff, wrow, meanstd2, intercept=0.0):
+    """Dataset-2 standardized tournament value (fixB comprehensive).
+
+    meanstd2's std row has a zero at index 3 (fuel cost): the old
+    (diff-mean)/0 produced inf (or NaN for 0/0), so the fuel term --
+    with a nonzero mean -- decided or poisoned every dataset-2
+    comparison regardless of the other attributes. A zero-std
+    attribute carries no standardization scale, so its term is
+    dropped (contributes 0) instead of dividing by zero."""
+    diff = np.asarray(diff, dtype=float)
+    means = np.asarray(meanstd2[0, :], dtype=float)
+    stds = np.asarray(meanstd2[1, :], dtype=float)
+    bscale = np.zeros_like(diff)
+    nz = stds != 0
+    bscale[nz] = (diff[nz] - means[nz]) / stds[nz]
+    return float(np.sum(bscale * np.asarray(wrow, dtype=float)) + intercept)
+
+
+def _choice_from_ojvalue(ojvalue):
+    """Tournament choice by sign: 0 (challenger) iff ojvalue < 0.
+
+    For finite ojvalue this is exactly abs(oj-1) > abs(oj+1). The
+    sign form also decides +-inf correctly; NaN (poisoned attributes
+    upstream) keeps the champion (choice 1) instead of the old
+    abs() comparison's accidental outcome."""
+    return 0 if ojvalue < 0 else 1
 
 
 def _route_values(path, link_lookup, link_lengths, max_node):
@@ -437,16 +555,27 @@ def _slots_in_old_order(needed):
     return sorted(needed, key=lambda slot: (slot[1], slot[0]))
 
 
-def _group_agent_paths(agentpath):
-    """Group agent row indices by path string: {path: [idx, ...]}.
+def _canon_path_key(path):
+    """Canonical path key: "1;2;3;" for any spelling of the same nodes.
 
-    Indices per path are in ascending order -- exactly the matches
-    the old per-route scan of agentpath returned, built once per
-    call instead of once per route.
-    """
+    Trailing/extra semicolons, spaces and float spellings ("1.0;2.0")
+    used to make observed-path grouping miss routes that differ only
+    in formatting (fixB comprehensive). Unparseable paths keep their
+    raw string as the key, so they still group with themselves."""
+    try:
+        nodes = [int(float(x)) for x in str(path).split(";") if x.strip()]
+    except (TypeError, ValueError):
+        return path
+    if len(nodes) < 2:
+        return path
+    return ";".join(str(n) for n in nodes) + ";"
+
+
+def _group_agent_paths(agentpath):
+    """Group agent row indices by canonical path: {path: [idx, ...]}."""
     grouped = {}
     for idx, p in enumerate(agentpath):
-        grouped.setdefault(p, []).append(idx)
+        grouped.setdefault(_canon_path_key(p), []).append(idx)
     return grouped
 
 
@@ -571,7 +700,7 @@ def _assignment_impl(itr, choiceset, user, routelocation, weights, meanstd28, me
             # output_agent.csv zone columns are DTALite-version-specific;
             # the OD is iteration-invariant, so take it from the input.
             _oc = netconfig.OD_COLS
-            agentOD = np.array([[_r[_oc[0]], _r[_oc[1]]] for _r in inputagent], dtype=float)
+            agentOD = np.array([[_r[_oc[0]], _r[_oc[1]]] for _r in inputagent])
         else:
             agentOD = np.column_stack([
 
@@ -593,7 +722,7 @@ def _assignment_impl(itr, choiceset, user, routelocation, weights, meanstd28, me
         # output_agent.csv) can have fewer rows than dsize (built from
         # the input). Indexing it with range(dsize) then crashes with an
         # opaque IndexError ("index N is out of bounds"). Name the cause.
-        _n_agent_rows = int(agent.shape[0])
+        _n_agent_rows = int(np.asarray(agent).shape[0])
         if _n_agent_rows != dsize:
             raise RuntimeError(
                 "[baltimore] DTALite output has %d agents but input had "
@@ -706,7 +835,7 @@ def _assignment_impl(itr, choiceset, user, routelocation, weights, meanstd28, me
 
         else:
 
-            findagent = _agentpath_index.get(path, [])
+            findagent = _agentpath_index.get(_canon_path_key(path), [])
 
 
 
@@ -825,16 +954,20 @@ def _assignment_impl(itr, choiceset, user, routelocation, weights, meanstd28, me
                 else:
 
                     # Observed times: mean -> tt, max -> pltt.
+                    # Non-finite observations are filtered (counted);
+                    # if none survive, price from the link tables.
+                    a = _finite_observed(agentn[ttloc, 2])
 
-                    # Fuel is still computed from the link tables.
-
-                    a = agentn[ttloc, 2]
-
-
-
-                    tt[(i, col)][k] = np.mean(a)
-
-                    pltt[(i, col)][k] = np.max(a)
+                    if a.size:
+                        tt[(i, col)][k] = np.mean(a)
+                        pltt[(i, col)][k] = np.max(a)
+                    else:
+                        _ttv, _fcv = traveltimecal_fastv2(
+                            dep_time, TDlink, path, link_lengths, gas,
+                            itr, 0)
+                        _check_price(_ttv, _fcv, (i, col, k))
+                        tt[(i, col)][k] = _ttv
+                        pltt[(i, col)][k] = _ttv
 
 
 
@@ -975,7 +1108,7 @@ def _assignment_impl(itr, choiceset, user, routelocation, weights, meanstd28, me
 
 
             if len(available) == 0:
-
+                PRICING_COUNTERS["available_zero"] += 1
                 continue
 
 
@@ -1032,49 +1165,26 @@ def _assignment_impl(itr, choiceset, user, routelocation, weights, meanstd28, me
 
                 # MATLAB weights() is 1-based; user preference IDs are 1-based
 
-                uid = int(user[i,1]) - 1
+                uid = _pref_uid(user, i, weights)
 
 
 
                 if int(user[i,1]) < 16650:
-
                     # Dataset28 distribution: no standardization
-
-                    bscale = diff
-
+                    utility = float(np.dot(diff, weights[uid, :5])
+                                    + weights[uid, 5])
                 else:
-
-                    # Dataset 2 distribution: standardize with meanstd2
-
-                    bscale = (
-
-                        diff - meanstd2[0, :]
-
-                    ) / meanstd2[1, :]
+                    # Dataset 2: standardize with meanstd2, zero-std
+                    # (fuel) term dropped instead of inf/NaN.
+                    utility = _ojvalue_dataset2(
+                        diff, weights[uid, :5], meanstd2,
+                        intercept=weights[uid, 5])
 
 
 
-                utility = (
-
-                    np.dot(
-
-                        bscale,
-
-                        weights[uid, :5]
-
-                    )
-
-                    + weights[uid, 5]
-
-                )
-
-
-
-                choice = (
-
-                    0 if abs(utility-1) > abs(utility + 1) else 1
-
-                )
+                if not np.isfinite(utility):
+                    PRICING_COUNTERS["nonfinite_ojvalue"] += 1
+                choice = _choice_from_ojvalue(utility)
 
 
 
@@ -1121,7 +1231,7 @@ def _assignment_impl(itr, choiceset, user, routelocation, weights, meanstd28, me
 
 
             if len(available) == 0:
-
+                PRICING_COUNTERS["available_zero"] += 1
                 continue
 
 
@@ -1338,7 +1448,9 @@ def fixedcomassignment(
 
     else:
 
-        T = pd.read_csv("DTALite_Files/output_agent.csv")
+        T = pd.read_csv("DTALite_Files/UOinfor_agent.csv"
+                        if itr == 100 else
+                        "DTALite_Files/output_agent.csv")
 
 
 
@@ -1400,6 +1512,10 @@ def fixedcomassignment(
         df = pd.read_csv("DTALite_Files/Each iteration.csv")
 
 
+
+    elif itr == 100:
+
+        df = pd.read_csv("DTALite_Files/UOinfor_LinkTDMOE.csv")
 
     else:
 
@@ -1514,7 +1630,7 @@ def fixedcomassignment(
 
 
 
-            findagent = _agentpath_index.get(path, [])
+            findagent = _agentpath_index.get(_canon_path_key(path), [])
 
 
 
@@ -1648,13 +1764,18 @@ def fixedcomassignment(
 
 
 
-                    a = agentn[ttloc, 2]
+                    a = _finite_observed(agentn[ttloc, 2])
 
-
-
-                    tt[(i, h)][k] = np.mean(a)
-
-                    pltt[(i, h)][k] = np.max(a)
+                    if a.size:
+                        tt[(i, h)][k] = np.mean(a)
+                        pltt[(i, h)][k] = np.max(a)
+                    else:
+                        _ttv, _fcv = traveltimecal_fastv2(
+                            dep_time, TDlink, path, length_data, gas,
+                            itr, 0)
+                        _check_price(_ttv, _fcv, (i, h, k))
+                        tt[(i, h)][k] = _ttv
+                        pltt[(i, h)][k] = _ttv
 
 
 
@@ -1733,7 +1854,9 @@ def fixedcomassignment(
 
 
             if len(available) == 0:
-
+                PRICING_COUNTERS["available_zero"] += 1
+                print("warning: fixed agent row %d has no available "
+                      "route; keeping prior choice" % i, flush=True)
                 continue
 
 
@@ -1818,7 +1941,7 @@ def fixedcomassignment(
 
                         # MATLAB weights() is 1-based; user preference IDs are 1-based
 
-                        uid = int(user[i, 1]) - 1
+                        uid = _pref_uid(user, i, weights)
 
 
 
@@ -1836,35 +1959,15 @@ def fixedcomassignment(
 
 
 
-                        bscale = (
-
-                            b - meanstd2[0, :]
-
-                        ) / meanstd2[1, :]
+                        uid = _pref_uid(user, i, weights)
+                        ojvalue = _ojvalue_dataset2(
+                            b, weights[uid, :5], meanstd2)
 
 
 
-                        uid = int(user[i, 1]) - 1
-
-
-
-                        ojvalue = np.sum(
-
-                            bscale *
-
-                            weights[uid, :5]
-
-                        )
-
-
-
-                    if abs(ojvalue - 1) > abs(ojvalue + 1):
-
-                        choice = 0
-
-                    else:
-
-                        choice = 1
+                    if not np.isfinite(ojvalue):
+                        PRICING_COUNTERS["nonfinite_ojvalue"] += 1
+                    choice = _choice_from_ojvalue(ojvalue)
 
 
 
@@ -1994,6 +2097,7 @@ def comassignment(
     elif itr == 100:
 
         T = pd.read_csv("DTALite_Files/UOinfor_agent.csv", usecols=[0, 7, 8, 9, 12, 29])
+        _assert_id_alignment(T.iloc[:, 0], inputagent, "UOinfor_agent.csv")
 
 
 
@@ -2023,7 +2127,7 @@ def comassignment(
             # _assignment_impl -- output zone columns are
             # DTALite-version-specific, node cols never match).
             _oc = netconfig.OD_COLS
-            agentOD = np.array([[_r[_oc[0]], _r[_oc[1]]] for _r in inputagent], dtype=float)
+            agentOD = np.array([[_r[_oc[0]], _r[_oc[1]]] for _r in inputagent])
         else:
             agentOD = np.column_stack(
 
@@ -2036,6 +2140,7 @@ def comassignment(
     else:
 
         T = pd.read_csv("DTALite_Files/output_agent.csv")
+        _assert_id_alignment(T.iloc[:, 0], inputagent, "output_agent.csv")
 
 
 
@@ -2065,7 +2170,7 @@ def comassignment(
             # _assignment_impl -- output zone columns are
             # DTALite-version-specific, node cols never match).
             _oc = netconfig.OD_COLS
-            agentOD = np.array([[_r[_oc[0]], _r[_oc[1]]] for _r in inputagent], dtype=float)
+            agentOD = np.array([[_r[_oc[0]], _r[_oc[1]]] for _r in inputagent])
         else:
             agentOD = np.column_stack(
 
@@ -2200,7 +2305,7 @@ def comassignment(
 
         else:
 
-            matches = _agentpath_index.get(path, [])
+            matches = _agentpath_index.get(_canon_path_key(path), [])
 
 
 
@@ -2336,13 +2441,18 @@ def comassignment(
 
 
 
-                    observed_tt = agentn[ttloc, 2]
+                    observed_tt = _finite_observed(agentn[ttloc, 2])
 
-
-
-                    tt[(i, h)][k] = np.mean(observed_tt)
-
-                    pltt[(i, h)][k] = np.max(observed_tt)
+                    if observed_tt.size:
+                        tt[(i, h)][k] = np.mean(observed_tt)
+                        pltt[(i, h)][k] = np.max(observed_tt)
+                    else:
+                        _ttv, _fcv = traveltimecal_fastv2(
+                            current_time, TDlink, path, length_data,
+                            gas, itr, 0)
+                        _check_price(_ttv, _fcv, (i, h, k))
+                        tt[(i, h)][k] = _ttv
+                        pltt[(i, h)][k] = _ttv
 
 
 
@@ -2417,7 +2527,13 @@ def comassignment(
 
 
         if len(available) == 0:
-
+            PRICING_COUNTERS["available_zero"] += 1
+            if i in member_set:
+                raise RuntimeError(
+                    "comassignment: member agent row %d (agent_id %s, "
+                    "zone pair %s) has no available route; refusing to "
+                    "leave it on the (0, 0) default choice"
+                    % (i, agent[i, 0], tuple(agentOD[i])))
             continue
 
 
@@ -2518,7 +2634,7 @@ def comassignment(
 
                         # MATLAB weights() is 1-based; user preference IDs are 1-based
 
-                        uid = int(user[i, 1]) - 1
+                        uid = _pref_uid(user, i, weights)
 
 
 
@@ -2534,33 +2650,15 @@ def comassignment(
 
 
 
-                        bscale = (
-
-                            b - meanstd2[0, :]
-
-                        ) / meanstd2[1, :]
+                        uid = _pref_uid(user, i, weights)
+                        ojvalue = _ojvalue_dataset2(
+                            b, weights[uid, :5], meanstd2)
 
 
 
-                        uid = int(user[i, 1]) - 1
-
-
-
-                        ojvalue = np.sum(
-
-                            bscale * weights[uid, :5]
-
-                        )
-
-
-
-                    if abs(ojvalue - 1) > abs(ojvalue + 1):
-
-                        choice = 0
-
-                    else:
-
-                        choice = 1
+                    if not np.isfinite(ojvalue):
+                        PRICING_COUNTERS["nonfinite_ojvalue"] += 1
+                    choice = _choice_from_ojvalue(ojvalue)
 
 
 
@@ -2582,13 +2680,18 @@ def comassignment(
 
     # ------------------------------------------------------------------
 
+    _log_pricing_counters("comassignment itr=%s" % (itr,))
+
     # Fixed-route users
 
     # ------------------------------------------------------------------
 
+    # Fixed users priced with the real iteration (fixB comprehensive):
+    # itr=1 hard-coded here priced them on free-flow/seed times in
+    # every actual-phase call (itr=100) instead of UOinfor times.
     nchoice, rposition = fixedcomassignment(
 
-        1,
+        itr,
 
         choiceset,
 
@@ -2642,6 +2745,26 @@ def comassignment(
     # order (parallel to final_choice). Filled in per phase below.
     _all_phase_rows = []
     _phase_row_index = None
+    # Phase-sim population (fixB comprehensive): background agents
+    # departing before TIME_START (warmup 960-1019, EE preload
+    # 900-1019) belong in every phase sim from the first one -- they
+    # are the congestion the peak phases react to -- but the phase
+    # windows (TIME_START, ...] never contained them, so phase sims
+    # ran without pre-peak background. _sim_rows is the sim file's
+    # row set; _all_phase_rows stays parallel to final_choice.
+    _realtime_rows = set(int(x) for x in np.asarray(realtime_user).ravel())
+    _sim_rows = set()
+    for _r_idx, _r in enumerate(inputagent):
+        try:
+            _dep = float(_r[6])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if is_background_agent(_r[0]) and _dep < netconfig.TIME_START:
+            _sim_rows.add(_r_idx)
+    if _sim_rows:
+        print("comassignment: %d pre-%d background agents included in "
+              "phase sims" % (len(_sim_rows), netconfig.TIME_START),
+              flush=True)
 
     for subitr in range(1, phase + 1):
 
@@ -2778,7 +2901,20 @@ def comassignment(
             elif isinstance(_path, np.ndarray):
                 _path = _path.flat[0]
                 raise SystemExit
+            if len(inputagent[_row]) < 12:
+                raise RuntimeError(
+                    "comassignment: inputagent row %d has %d columns; "
+                    "path/endpoint columns (4, 5, 11) are absent"
+                    % (_row, len(inputagent[_row])))
             if not is_background_agent(inputagent[_row][0]):
+                _nd_chk = [x.strip() for x in str(_path).split(';')
+                           if x.strip()]
+                if len(_nd_chk) < 2 or int(float(_nd_chk[0])) < 1 \
+                        or int(float(_nd_chk[-1])) < 1:
+                    raise RuntimeError(
+                        "comassignment phase %d: agent %s assigned "
+                        "path %r with invalid endpoints"
+                        % (subitr, inputagent[_row][0], _path))
                 inputagent[_row][11] = str(_path)
                 # DTALite rejects the whole agent file when from/to
                 # nodes do not match path endpoints (distributed
@@ -2792,12 +2928,39 @@ def comassignment(
             # keeps the given path. The row still joins
             # _all_phase_rows below, so DTALite simulates it
             # and it still loads the links.
+        _sim_rows.update(_phase_rows)
+        _phase_has_realtime = any(_r in _realtime_rows
+                                  for _r in _phase_rows)
+        if subitr == phase:
+            # Final flush: every remaining row joins the sim file
+            # (exactly-TIME_START internal agents fall in no phase
+            # window; give them their nchoice/rposition path).
+            for _r_idx, _r in enumerate(inputagent):
+                if _r_idx in _sim_rows:
+                    continue
+                if not is_background_agent(_r[0]):
+                    _p = choiceset[int(nchoice[_r_idx]),
+                                   int(rposition[_r_idx])]
+                    _nd = [x.strip() for x in str(_p).split(';')
+                           if x.strip()]
+                    if len(_nd) >= 2:
+                        _r[11] = str(_p)
+                        _r[4] = _nd[0]
+                        _r[5] = _nd[-1]
+                _sim_rows.add(_r_idx)
+        # Skip phase sims when the real-time group is empty overall
+        # (fixB comprehensive): no agent can react in any phase, so
+        # five of the six sims only re-simulate a growing prefix.
+        # The final phase always sims (flush above), once, with every
+        # agent. Per-phase-empty still sims: those agents' load feeds
+        # later phases' observed/TD pricing.
+        if not _realtime_rows and subitr != phase:
+            print("comassignment phase %d: real-time group empty, "
+                  "skipping phase sim" % subitr, flush=True)
+            continue
         if os.path.exists("DTALite_Files/input_agent.csv"):
             os.remove("DTALite_Files/input_agent.csv")
-        # The phase file holds the agents processed so far (all phases
-        # up to this one), in file order: same count as the old prefix
-        # write, but the right agents with the right paths.
-        _processed = sorted(set(_all_phase_rows))
+        _processed = sorted(_sim_rows)
         final_inputagent = [inputagent[_i] for _i in _processed]
         df = pd.DataFrame(
             final_inputagent,
@@ -2820,10 +2983,9 @@ def comassignment(
             ],
         )
         df.to_csv("DTALite_Files/input_agent.csv", index=False)
-        # DTALite's own stop messages used to go to DEVNULL, which is
-        # how a mid-assignment exit(0) stayed invisible. Keep this
-        # phase's stdout/stderr in a log file next to the outputs.
         _phase_log = "DTALite_Files/dtalite_comassignment_phase%d.log" % subitr
+        _dt_t0 = time.time()
+        clear_stale_outputs("DTALite_Files")
         if _engine == "pysim":
             with open(_phase_log, "w") as _lf:
                 _engine_mod.run_pysim(
@@ -2843,7 +3005,7 @@ def comassignment(
                 kill_dtalite_leftovers()
                 raise RuntimeError(
                     f"DTALite.exe timed out after {_dtalite_timeout()}s in comassignment phase {subitr}")
-        check_dtalite_outputs("comassignment phase %d" % subitr, _phase_log)
+        check_dtalite_outputs("comassignment phase %d" % subitr, _phase_log, since=_dt_t0)
 
         sanitize_dtalite_outputs()
 

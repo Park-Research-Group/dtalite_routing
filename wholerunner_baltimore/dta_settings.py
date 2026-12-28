@@ -20,6 +20,7 @@ Pure stdlib; no third-party imports.
 
 import os
 import re
+import tempfile
 
 
 def read_settings(path):
@@ -30,28 +31,84 @@ def read_settings(path):
     return text, newline
 
 
+# A value may carry a trailing comment ("key = 300  ; minutes" or
+# "# ..."). The comment is not part of the value: get_value strips it
+# (callers int() the result) and set_value preserves it byte-for-byte.
+_COMMENT_RE = re.compile(r"^(.*?)([ \t]+(?:;|#|//)[^\r\n]*)$")
+
+
+def _key_matches(text, key):
+    return list(re.finditer(
+        r"(?m)^[ \t]*%s[ \t]*=[ \t]*([^\r\n]*)" % re.escape(key), text))
+
+
 def get_value(text, key):
-    """Current value string of `key` in DTASettings text, or None."""
-    m = re.search(r"(?m)^[ \t]*%s[ \t]*=[ \t]*([^\r\n]*)"
-                  % re.escape(key), text)
-    return m.group(1).strip() if m else None
+    """Current value string of `key` in DTASettings text, or None.
+
+    Raises ValueError when the key appears more than once: DTALite's
+    INI reader takes one of them (which one is version-dependent), so
+    a duplicate means the effective setting is unknowable from here
+    and patching only the first could silently do nothing.
+    """
+    matches = _key_matches(text, key)
+    if len(matches) > 1:
+        raise ValueError(
+            "DTASettings key %s appears %d times; refusing to guess "
+            "which one DTALite reads" % (key, len(matches)))
+    if not matches:
+        return None
+    raw = matches[0].group(1).strip()
+    m = _COMMENT_RE.match(raw)
+    return m.group(1).strip() if m else raw
 
 
 def set_value(text, key, value):
-    """DTASettings text with `key` set to `value` (first occurrence).
+    """DTASettings text with `key` set to `value`.
 
-    Only the value after '=' is replaced; the key, spacing, and line
-    ending are untouched. Raises KeyError if the key is absent, so a
-    typo'd key or a settings file from another DTALite version fails
-    loudly instead of silently running with the wrong settings.
+    Only the value after '=' is replaced; the key, spacing, trailing
+    comment, and line ending are untouched. Raises KeyError if the
+    key is absent (a typo'd key or a settings file from another
+    DTALite version fails loudly instead of silently running with the
+    wrong settings) and ValueError if it appears more than once.
     """
-    pattern = re.compile(r"(?m)^([ \t]*%s[ \t]*=[ \t]*)[^\r\n]*"
+    if len(_key_matches(text, key)) > 1:
+        raise ValueError(
+            "DTASettings key %s appears more than once; refusing to "
+            "patch only one occurrence" % key)
+    pattern = re.compile(r"(?m)^([ \t]*%s[ \t]*=[ \t]*)([^\r\n]*)"
                          % re.escape(key))
-    new_text, n = pattern.subn(lambda m: m.group(1) + str(value), text,
-                               count=1)
+
+    def _sub(m):
+        cm = _COMMENT_RE.match(m.group(2).strip())
+        comment = cm.group(2) if cm else ""
+        return m.group(1) + str(value) + comment
+
+    new_text, n = pattern.subn(_sub, text, count=1)
     if n == 0:
         raise KeyError("DTASettings key not found: %s" % key)
     return new_text
+
+
+def _atomic_write(path, text):
+    """Write text to path atomically (temp file in the same directory
+    + os.replace), so a crash mid-write never leaves a truncated
+    settings file for DTALite to read. Line endings in `text` are
+    written as-is (newline="")."""
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".dta_settings_",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def patch_settings_file(path, overrides):
@@ -65,12 +122,22 @@ def patch_settings_file(path, overrides):
     for key, value in overrides.items():
         previous[key] = get_value(text, key)
         text = set_value(text, key, value)
-    # Write with newline="" (no translation): `text` already carries the
-    # file's original line endings. Writing with newline="\r\n" would
-    # translate each "\n" to "\r\n" on top of the "\r" already in the
-    # text and produce "\r\r\n" (the doubled-carriage-return bug).
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(text)
+    # Atomic write, newline="" (no translation): `text` already
+    # carries the file's original line endings. Writing with
+    # newline="\r\n" would translate each "\n" to "\r\n" on top of
+    # the "\r" already in the text and produce "\r\r\n" (the
+    # doubled-carriage-return bug).
+    _atomic_write(path, text)
+    # Read back and verify every patched key actually landed; a
+    # settings patch that silently did not take is a wrong-window /
+    # wrong-aggregation run that still looks healthy.
+    check_text, _ = read_settings(path)
+    for key, value in overrides.items():
+        got = get_value(check_text, key)
+        if got != str(value):
+            raise RuntimeError(
+                "DTASettings patch did not land: %s is %r in %s after "
+                "writing, expected %r" % (key, got, path, str(value)))
     return previous
 
 
@@ -104,6 +171,10 @@ def patch_demand_file_list_start(data_dir, start):
     for row in rows:
         cols = row.split(",")
         if len(cols) > 8 and cols[2].strip() == "input_agent.csv":
+            if previous is not None:
+                raise ValueError(
+                    "multiple input_agent.csv rows in %s; refusing to "
+                    "guess which demand window DTALite uses" % path)
             previous = cols[7]
             cols[7] = str(start)
             row = ",".join(cols)
@@ -112,8 +183,15 @@ def patch_demand_file_list_start(data_dir, start):
         raise ValueError(
             "no input_agent.csv row in %s; cannot set demand start time"
             % path)
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(newline.join(out))
+    _atomic_write(path, newline.join(out))
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        landed = [r.split(",")[7] for r in f.read().split(newline)
+                  if len(r.split(",")) > 8
+                  and r.split(",")[2].strip() == "input_agent.csv"]
+    if landed != [str(start)]:
+        raise RuntimeError(
+            "demand start patch did not land in %s: read back %r, "
+            "expected [%r]" % (path, landed, str(start)))
     return previous
 
 

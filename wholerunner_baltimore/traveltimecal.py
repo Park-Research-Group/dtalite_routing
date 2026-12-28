@@ -1,9 +1,85 @@
+import bisect
+
 import numpy as np
 import os
 _VERBOSE = os.environ.get('DTALITE_VERBOSE') == '1'
 def _vprint(*a, **k):
     if _VERBOSE:
         print(*a, **k)
+
+# TD lookup counters (fixB certain): exact-timestamp hits, free-flow
+# fallbacks, non-finite TD values rejected, duplicate rows dropped
+# (first row wins, matching the link_lookup convention elsewhere).
+TD_STATS = {"hits": 0, "bin_hits": 0, "misses": 0,
+            "nonfinite": 0, "duplicate_rows": 0}
+
+def td_hit_stats():
+    """Copy of the TD lookup counters, with the hit rate."""
+    out = dict(TD_STATS)
+    total = out["hits"] + out.get("bin_hits", 0) + out["misses"]
+    out["hit_rate"] = ((out["hits"] + out.get("bin_hits", 0)) / total
+                       if total else None)
+    return out
+
+def _first_wins_map(rows, key_fn, val_fn):
+    out = {}
+    for row in rows:
+        if not np.all(np.isfinite(np.asarray(row[:4], dtype=float))):
+            TD_STATS["nonfinite"] += 1
+            continue
+        key = key_fn(row)
+        if key in out:
+            TD_STATS["duplicate_rows"] += 1
+            continue
+        out[key] = val_fn(row)
+    return out
+
+def build_td_bin_index(tdlink_map):
+    """Bin-aware index over a {(ts, from, to): tt} TD map.
+
+    LinkTDMOE timestamps are bin starts (aggregation 1/10/300 min).
+    Exact-minute lookup misses every minute inside a coarse bin and
+    silently falls back to free-flow; the containing bin is the
+    observed value for that minute. Returns
+    ({(from, to): (starts, values)}, width) where width is the
+    smallest positive gap between distinct bin starts in the map
+    (None when there is a single bin start, whose bin is taken to
+    contain every t >= start). A t before the first bin start, or at
+    or after start+width of the last bin, has no containing bin.
+    """
+    per_link = {}
+    starts_all = set()
+    for (ts, a, b), val in tdlink_map.items():
+        if val is None or not np.isfinite(val):
+            continue
+        per_link.setdefault((a, b), []).append((int(ts), float(val)))
+        starts_all.add(int(ts))
+    index = {}
+    for link, rows in per_link.items():
+        rows.sort()
+        index[link] = ([r[0] for r in rows], [r[1] for r in rows])
+    ordered = sorted(starts_all)
+    gaps = [y - x for x, y in zip(ordered[:-1], ordered[1:]) if y > x]
+    width = min(gaps) if gaps else None
+    return index, width
+
+
+def td_bin_lookup(bin_index, t, a, b):
+    """Containing-bin travel time for link (a, b) at minute t, or None."""
+    if bin_index is None:
+        return None
+    index, width = bin_index
+    entry = index.get((a, b))
+    if entry is None:
+        return None
+    starts, values = entry
+    i = bisect.bisect_right(starts, int(np.floor(t))) - 1
+    if i < 0:
+        return None
+    if width is not None and t >= starts[i] + width:
+        return None
+    return values[i]
+
 
 def traveltimecal(timestamp, TDlink, path, length_data, gas, itr, empty):
 
@@ -42,12 +118,17 @@ def traveltimecal(timestamp, TDlink, path, length_data, gas, itr, empty):
             traveltimecal.tdlink_map = {}
 
             for r in range(TDlink.shape[0]):
+                if not np.all(np.isfinite(TDlink[r, :4])):
+                    TD_STATS["nonfinite"] += 1
+                    continue
                 key = (
                     f"{int(TDlink[r, 2])}_"
                     f"{int(TDlink[r, 0])}_"
                     f"{int(TDlink[r, 1])}"
                 )
-
+                if key in traveltimecal.tdlink_map:
+                    TD_STATS["duplicate_rows"] += 1
+                    continue
                 traveltimecal.tdlink_map[key] = TDlink[r, 3]
 
             _vprint(
@@ -67,8 +148,10 @@ def traveltimecal(timestamp, TDlink, path, length_data, gas, itr, empty):
             key = f"{int(np.floor(timestamp + m))}_{from_node}_{to_node}"
 
             if key in traveltimecal.tdlink_map:
+                TD_STATS["hits"] += 1
                 travel_time = traveltimecal.tdlink_map[key]
             else:
+                TD_STATS["misses"] += 1
 
                 po = np.where(
                     (length_data[:, 0] == from_node) & 
@@ -174,15 +257,13 @@ def traveltimecal_fast(timestamp, TDlink, path, length_data, gas, itr, empty):
 
         traveltimecal_fast.tdlink_map = {}
 
-        for r in range(TDlink.shape[0]):
-            key = (
-                int(TDlink[r, 2]),  # timestamp
-                int(TDlink[r, 0]),  # from node
-                int(TDlink[r, 1])   # to node
-            )
+        traveltimecal_fast.tdlink_map = _first_wins_map(
+            TDlink,
+            lambda row: (int(row[2]), int(row[0]), int(row[1])),
+            lambda row: float(row[3]))
 
-            traveltimecal_fast.tdlink_map[key] = float(TDlink[r, 3])
-
+        traveltimecal_fast.td_bin_index = build_td_bin_index(
+            traveltimecal_fast.tdlink_map)
         _vprint(
             f"✓ TDlink lookup table created with "
             f"{len(traveltimecal_fast.tdlink_map):,} entries"
@@ -192,17 +273,10 @@ def traveltimecal_fast(timestamp, TDlink, path, length_data, gas, itr, empty):
 
         traveltimecal_fast.length_map = {}
 
-        for r in range(length_data.shape[0]):
-
-            key = (
-                int(length_data[r, 0]),
-                int(length_data[r, 1])
-            )
-
-            traveltimecal_fast.length_map[key] = (
-                float(length_data[r, 2]),  # length
-                float(length_data[r, 3])   # freeflow speed
-            )
+        traveltimecal_fast.length_map = _first_wins_map(
+            length_data,
+            lambda row: (int(row[0]), int(row[1])),
+            lambda row: (float(row[2]), float(row[3])))
 
         _vprint(
             f"✓ Length lookup table created with "
@@ -278,10 +352,16 @@ def traveltimecal_fast(timestamp, TDlink, path, length_data, gas, itr, empty):
         )
 
         if td_key in traveltimecal_fast.tdlink_map:
-
+            TD_STATS["hits"] += 1
             travel_time = traveltimecal_fast.tdlink_map[td_key]
-
+        elif td_bin_lookup(getattr(traveltimecal_fast, "td_bin_index", None),
+                           td_key[0], from_node, to_node) is not None:
+            TD_STATS["bin_hits"] += 1
+            travel_time = td_bin_lookup(
+                traveltimecal_fast.td_bin_index, td_key[0],
+                from_node, to_node)
         else:
+            TD_STATS["misses"] += 1
 
             # Fallback to free-flow time
             if link_info is not None:
@@ -347,30 +427,22 @@ def traveltimecal_fastv2(timestamp, TDlink, path, length_data, gas, itr, empty):
 
         _vprint('Building TDLink cache...')
 
-        traveltimecal_fastv2.tdlink_map = {
-            (
-                int(row[2]),
-                int(row[0]),
-                int(row[1])
-            ): float(row[3])
-            for row in TDlink
-        }
+        traveltimecal_fastv2.tdlink_map = _first_wins_map(
+            TDlink,
+            lambda row: (int(row[2]), int(row[0]), int(row[1])),
+            lambda row: float(row[3]))
 
+        traveltimecal_fastv2.td_bin_index = build_td_bin_index(
+            traveltimecal_fastv2.tdlink_map)
         _vprint(f"TDLink entries = ")
         _vprint(f"{len(traveltimecal_fastv2.tdlink_map):,}")
 
         _vprint('Building length cache ...')
 
-        traveltimecal_fastv2.length_map = {
-            (
-                int(row[0]),
-                int(row[1])
-            ): (
-                float(row[2]),
-                float(row[3])
-            )
-            for row in length_data
-        }
+        traveltimecal_fastv2.length_map = _first_wins_map(
+            length_data,
+            lambda row: (int(row[0]), int(row[1])),
+            lambda row: (float(row[2]), float(row[3])))
 
         _vprint('Length entries = ')
         _vprint(f"{len(traveltimecal_fastv2.length_map):,}")
@@ -450,6 +522,18 @@ def traveltimecal_fastv2(timestamp, TDlink, path, length_data, gas, itr, empty):
         travel_time = (
             traveltimecal_fastv2.tdlink_map.get(td_key)
         )
+        if travel_time is not None and np.isfinite(travel_time):
+            TD_STATS["hits"] += 1
+        else:
+            if travel_time is not None:
+                TD_STATS["nonfinite"] += 1
+            travel_time = td_bin_lookup(
+                getattr(traveltimecal_fastv2, "td_bin_index", None),
+                td_key[0], from_node, to_node)
+            if travel_time is not None:
+                TD_STATS["bin_hits"] += 1
+            else:
+                TD_STATS["misses"] += 1
 
         if travel_time is None:
             if link_info is not None:
@@ -492,7 +576,8 @@ def traveltimecal_fastv2(timestamp, TDlink, path, length_data, gas, itr, empty):
 
 
 def calculate_path_result_guarded(path_nodes, departure_time, length_map,
-                                  tdlink_map, gas=3.0, path_result_cache=None):
+                                  tdlink_map, gas=3.0, path_result_cache=None,
+                                  td_bin_index=None):
     """
     Time-dependent path travel time and fuel cost, guarded against bad
     TD-link entries.
@@ -537,6 +622,11 @@ def calculate_path_result_guarded(path_nodes, departure_time, length_map,
     """
     if path_result_cache is None:
         path_result_cache = {}
+    if td_bin_index is None:
+        # Callers with a big table should build once via
+        # build_td_bin_index and pass it; building here is correct
+        # but O(table) per call.
+        td_bin_index = build_td_bin_index(tdlink_map)
 
     cache_key = (int(np.floor(departure_time)), path_nodes)
 
@@ -557,6 +647,17 @@ def calculate_path_result_guarded(path_nodes, departure_time, length_map,
         travel_time = tdlink_map.get(
             (current_time, from_node, to_node)
         )
+        if travel_time is not None and np.isfinite(travel_time):
+            TD_STATS["hits"] += 1
+        else:
+            if travel_time is not None:
+                TD_STATS["nonfinite"] += 1
+            travel_time = td_bin_lookup(td_bin_index, current_time,
+                                        from_node, to_node)
+            if travel_time is not None:
+                TD_STATS["bin_hits"] += 1
+            else:
+                TD_STATS["misses"] += 1
 
         if travel_time is None or not np.isfinite(travel_time):
             if link_info is None:

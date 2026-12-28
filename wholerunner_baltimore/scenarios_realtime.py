@@ -489,13 +489,68 @@ def read_choice_set(mat_path):
 # DTALite
 # ---------------------------------------------------------------------------
 
+def _csv_has_data_row(path):
+    """True when a CSV holds a non-blank line after its header.
+    Streamed; stops at the first data line."""
+    try:
+        with open(path, "rb") as f:
+            if not f.readline().strip():
+                return False
+            for line in f:
+                if line.strip().strip(b","):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _clear_output_files(data_dir):
+    """Delete output_* files in data_dir, raising on any that cannot
+    be removed (a leftover could be mistaken for fresh results)."""
+    for name in sorted(os.listdir(data_dir)):
+        if name.startswith("output_"):
+            path = os.path.join(data_dir, name)
+            if os.path.isfile(path):  # never os.remove a directory
+                try:
+                    os.remove(path)
+                except OSError as exc:
+                    raise ScenarioError(
+                        "could not delete stale output %s: %s; refusing "
+                        "to run" % (path, exc))
+
+
+def _verify_dtalite_outputs(data_dir, since):
+    """Raise ScenarioError unless output_agent.csv and
+    output_LinkTDMOE.csv both hold data rows written by this call.
+
+    DTALite exits 0 on input rejection and mid-assignment stops,
+    leaving header-only outputs; rc=0 alone proves nothing. Both
+    engines (DTALite, PySim) write both files on a healthy load.
+    """
+    for name in ("output_agent.csv", "output_LinkTDMOE.csv"):
+        path = os.path.join(data_dir, name)
+        if not _csv_has_data_row(path):
+            raise ScenarioError(
+                "DTALite exited 0 but %s is missing/header-only; the "
+                "agent file was likely rejected at load or the run "
+                "stopped early" % path)
+        if since is not None and os.path.getmtime(path) < since - 2:
+            raise ScenarioError(
+                "DTALite exited 0 but %s is stale (predates the call); "
+                "it did not refresh its outputs" % path)
+
+
 def run_dtalite(data_dir, timeout=None, engine=None, iteration=None):
     """Run DTALite once; fail fast with a clean error on any failure.
 
-    The executable is verified BEFORE any stale output_* files are deleted,
-    so a missing-exe run cannot destroy prior outputs.  Candidates that
-    exit non-zero fall through to the next one (e.g. a non-zero wine exit
-    does not preclude trying the native binary).
+    The executable is verified BEFORE any stale output_* files are
+    deleted, so a missing-exe run cannot destroy prior outputs.
+    Candidates that fail -- non-zero exit, launch error, or rc=0 with
+    missing/header-only outputs -- fall through to the next one
+    (e.g. a non-zero wine exit does not preclude trying the native
+    binary), with stale outputs re-cleared before each attempt so a
+    failed candidate's partial files can never be read as the next
+    candidate's results. stdin is DEVNULL throughout.
     """
     if timeout is None:
         timeout = _call_timeout_default()
@@ -507,15 +562,13 @@ def run_dtalite(data_dir, timeout=None, engine=None, iteration=None):
             _engine_mod.pysim_command(data_dir)
         except RuntimeError as exc:
             raise ScenarioError(str(exc))
-        for name in sorted(os.listdir(data_dir)):
-            if name.startswith("output_"):
-                path = os.path.join(data_dir, name)
-                if os.path.isfile(path):  # never os.remove a directory
-                    os.remove(path)
+        _clear_output_files(data_dir)
+        _t0 = time.time()
         try:
             _engine_mod.run_pysim(data_dir, timeout, "scenarios_realtime")
         except RuntimeError as exc:
             raise ScenarioError(str(exc))
+        _verify_dtalite_outputs(data_dir, _t0)
         return
 
     # Verify an executable exists first; a missing-exe run must not
@@ -535,18 +588,15 @@ def run_dtalite(data_dir, timeout=None, engine=None, iteration=None):
             "(looked for DTALite.exe and DTALite)" % data_dir
         )
 
-    for name in sorted(os.listdir(data_dir)):
-        if name.startswith("output_"):
-            path = os.path.join(data_dir, name)
-            if os.path.isfile(path):  # never os.remove a directory
-                os.remove(path)
-
     last_error = None
     for cmd in commands:
+        _clear_output_files(data_dir)
+        _t0 = time.time()
         try:
             proc = resource_profiler.run_subprocess(
                 cmd, phase="dtalite_realtime", iteration=iteration,
                 cwd=data_dir,
+                stdin=subprocess.DEVNULL,
                 timeout=timeout,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -564,9 +614,20 @@ def run_dtalite(data_dir, timeout=None, engine=None, iteration=None):
                 "DTALite failed (exit code %d): %s" % (proc.returncode, detail[-2000:])
             )
             continue  # fall through to the next candidate
+        try:
+            _verify_dtalite_outputs(data_dir, _t0)
+        except ScenarioError as exc:
+            # rc=0 but no real outputs (input rejection): this
+            # candidate did not run the assignment. Re-clearing at
+            # the top of the loop keeps its header-only files from
+            # contaminating the next candidate.
+            detail = (proc.stderr or proc.stdout or "").strip()
+            last_error = ScenarioError(
+                "%s (candidate %s; last DTALite output: %s)"
+                % (exc, cmd[0], detail[-500:] or "none"))
+            continue
         return
     raise ScenarioError("could not launch DTALite in %s: %s" % (data_dir, last_error))
-
 
 def write_input_agent(template_path, out_path, agent_col, path_col, paths):
     """Rewrite the demand template with per-agent paths, byte-identical otherwise.
@@ -602,10 +663,15 @@ def write_input_agent(template_path, out_path, agent_col, path_col, paths):
     path_idx = names.index(path_col.strip())
     # DTALite rejects the whole agent file when from/to nodes do not
     # match path endpoints; rewrite them with the path (Dec 21 2026).
-    from_idx = (names.index("from_origin_node_id")
-                if "from_origin_node_id" in names else None)
-    to_idx = (names.index("to_destination_node_id")
-              if "to_destination_node_id" in names else None)
+    # Fail if the endpoint columns are absent (fixB certain) instead
+    # of silently leaving template endpoints in place.
+    for _col in ("from_origin_node_id", "to_destination_node_id"):
+        if _col not in names:
+            raise ScenarioError(
+                "column '%s' not found in %s; cannot rewrite path "
+                "endpoints" % (_col, template_path))
+    from_idx = names.index("from_origin_node_id")
+    to_idx = names.index("to_destination_node_id")
     width = len(header)
 
     seen = set()
@@ -628,11 +694,13 @@ def write_input_agent(template_path, out_path, agent_col, path_col, paths):
             raise ScenarioError("no route assigned for agent_id %d" % aid)
         nodes = paths[aid]
         if nodes is not None:
+            if len(nodes) < 2 or nodes[0] < 1 or nodes[-1] < 1:
+                raise ScenarioError(
+                    "agent %d assigned path %r has invalid endpoints "
+                    "(need >= 2 nodes, endpoints >= 1)" % (aid, nodes))
             row[path_idx] = ";".join(str(n) for n in nodes) + ";"
-            if from_idx is not None and len(nodes) >= 1:
-                row[from_idx] = str(nodes[0])
-            if to_idx is not None and len(nodes) >= 1:
-                row[to_idx] = str(nodes[-1])
+            row[from_idx] = str(nodes[0])
+            row[to_idx] = str(nodes[-1])
         out_rows.append(row[:width])
 
     with open(out_path, "w", newline="") as f:
@@ -645,7 +713,7 @@ def write_input_agent(template_path, out_path, agent_col, path_col, paths):
 # X_{m-1} construction and reactive assignment
 # ---------------------------------------------------------------------------
 
-def build_interval_link_times(tdmoe_df, sigma):
+def build_interval_link_times(tdmoe_df, sigma, needed_intervals=None):
     """Mean travel time per directed link per departure-time interval.
 
     Returns dict interval_key -> {(from, to): mean minutes}, where
@@ -669,6 +737,12 @@ def build_interval_link_times(tdmoe_df, sigma):
     df["from_node_id"] = df["from_node_id"].astype(int)
     df["to_node_id"] = df["to_node_id"].astype(int)
     df["interval"] = np.floor(df["timestamp_in_min"].to_numpy() / sigma).astype(int)
+    if needed_intervals is not None:
+        # Result-identical memory filter: assign_paths only queries
+        # interval m-1 for an interval m some agent departs in.
+        df = df[df["interval"].isin(list(needed_intervals))]
+        if df.empty:
+            return {}
     grouped = df.groupby(["interval", "from_node_id", "to_node_id"])[
         "travel_time_in_min"
     ].mean()
@@ -678,7 +752,7 @@ def build_interval_link_times(tdmoe_df, sigma):
     return table
 
 
-def read_interval_link_times_streaming(tdmoe_path, sigma):
+def read_interval_link_times_streaming(tdmoe_path, sigma, needed_intervals=None):
     """Streaming version of read_ragged_csv + build_interval_link_times.
 
     Same result -- {interval: {(from, to): mean travel time in min}} --
@@ -747,7 +821,11 @@ def read_interval_link_times_streaming(tdmoe_path, sigma):
             # convert float NaN to integer). Skip non-finite rows.
             if not (math.isfinite(ts) and math.isfinite(tt)):
                 continue
-            key = (math.floor(ts / sigma), u, v)
+            interval = math.floor(ts / sigma)
+            if (needed_intervals is not None
+                    and interval not in needed_intervals):
+                continue
+            key = (interval, u, v)
             sums[key] = sums.get(key, 0.0) + tt
             counts[key] = counts.get(key, 0) + 1
     table = {}
@@ -854,7 +932,7 @@ def assign_paths(agents, od_routes, free_flow, interval_table, sigma):
 # Results
 # ---------------------------------------------------------------------------
 
-def read_vehicle_hours(output_agent_path):
+def read_vehicle_hours(output_agent_path, return_counts=False):
     """Internal-only vehicle-hours from output_agent.csv (sum of
     travel_time / 60 over internal agents). Returns
     (vehicle_hours, n_internal, n_warmup_completed, n_ee_completed)."""
@@ -864,18 +942,35 @@ def read_vehicle_hours(output_agent_path):
     aids = pd.to_numeric(df[aid_col], errors="coerce")
     n_int, n_ee, n_wu = count_agent_bands(aids.dropna())
     internal = aids < BACKGROUND_ID_MIN
-    minutes = pd.to_numeric(df.loc[internal, tt_col], errors="coerce")
-    if minutes.isna().any():
-        raise ScenarioError("NaN travel times in %s" % output_agent_path)
-    return (float(minutes.sum()) / 60.0, int(internal.sum()),
-            n_wu, n_ee)
+    # Completed-internal only (fixB comprehensive): incomplete rows
+    # (complete_flag not marking completion, or non-finite travel
+    # time) are excluded and counted as missing instead of raising
+    # or contributing partial times.
+    if "complete_flag" in df.columns:
+        _flags = df["complete_flag"].astype(str).str.strip().str.lower()
+        _completed = _flags.isin(
+            ("c", "complete", "completed", "1", "true", "yes"))
+    else:
+        _completed = pd.Series(True, index=df.index)
+    minutes_all = pd.to_numeric(df.loc[internal, tt_col], errors="coerce")
+    minutes = minutes_all[_completed[internal]].dropna()
+    # Reporting counts only (fixB certain): completed = complete_flag
+    # marks completion (all rows when the column is absent, matching
+    # _row_completed elsewhere); missing = launched - completed.
+    n_completed = int(minutes.shape[0])
+    counts = {"launched_internal": int(internal.sum()),
+              "completed_internal": n_completed,
+              "missing_internal": int(internal.sum()) - n_completed}
+    out = (float(minutes.sum()) / 60.0, n_completed, n_wu, n_ee)
+    return out + (counts,) if return_counts else out
 
 
-def write_outputs(result_dir, sigma, agents, paths, template_df, meta,
-                  vehicle_hours, n_simulated, stats, seed):
-    """Write realtime_routes.csv and realtime_summary.txt; return key numbers."""
+def write_routes_file(result_dir, sigma, paths, template_df, meta):
+    """Write realtime_routes.csv (the guidance routes) and return its
+    path. Called before the Step-2 DTALite run as well as from
+    write_outputs, so the routes survive a Step-2 failure instead of
+    existing only in this process's memory."""
     os.makedirs(result_dir, exist_ok=True)
-
     template_paths = template_df.set_index(
         pd.to_numeric(template_df[meta["agent_col"]]).to_numpy()
     )[meta["path_col"]]
@@ -885,7 +980,6 @@ def write_outputs(result_dir, sigma, agents, paths, template_df, meta,
             path_strings[agent_id] = str(template_paths.loc[float(agent_id)])
         else:
             path_strings[agent_id] = ";".join(str(n) for n in nodes) + ";"
-
     routes_path = os.path.join(result_dir, "realtime_routes.csv")
     with open(routes_path, "w", newline="") as f:
         writer = csv.writer(f)
@@ -894,6 +988,14 @@ def write_outputs(result_dir, sigma, agents, paths, template_df, meta,
             writer.writerow(
                 [agent_id, path_strings[agent_id], sigma, paths[agent_id][1]]
             )
+    return routes_path
+
+
+def write_outputs(result_dir, sigma, agents, paths, template_df, meta,
+                  vehicle_hours, n_simulated, stats, seed):
+    """Write realtime_routes.csv and realtime_summary.txt; return key numbers."""
+    routes_path = write_routes_file(result_dir, sigma, paths,
+                                    template_df, meta)
 
     target = TARGET_VEHICLE_HOURS[sigma] if not netconfig.is_baltimore() else None
     if target is not None:
@@ -1050,6 +1152,10 @@ def main(argv=None):
     agents["interval_m"] = np.floor(
         agents["_departure"].to_numpy() / sigma
     ).astype(int)
+    # Intervals assign_paths can query: m-1 for each departure
+    # interval m present (m=0 uses free-flow, queries nothing).
+    _needed_intervals = {int(m) - 1 for m in agents["interval_m"].unique()
+                         if int(m) != 0}
 
     input_agent_path = os.path.join(data_dir, "input_agent.csv")
 
@@ -1101,7 +1207,7 @@ def main(argv=None):
             # broken 300-min setting collapses to exactly 1 interval) and
             # the empty-X-bin count in realtime_summary.txt.
             interval_table, n_tdmoe = read_interval_link_times_streaming(
-                tdmoe_path, sigma)
+                tdmoe_path, sigma, needed_intervals=_needed_intervals)
             if n_tdmoe == 0:
                 raise ScenarioError(
                     "no link-time rows in %s; DTALite produced no observations"
@@ -1116,7 +1222,8 @@ def main(argv=None):
                 raise ScenarioError(
                     "no link-time rows in %s; DTALite produced no observations" % tdmoe_path
                 )
-            interval_table = build_interval_link_times(tdmoe, sigma)
+            interval_table = build_interval_link_times(
+                tdmoe, sigma, needed_intervals=_needed_intervals)
             n_tdmoe = len(tdmoe)
         print(
             "step 1: LinkTDMOE parsed (%d rows, %d intervals with data)"
@@ -1142,6 +1249,7 @@ def main(argv=None):
         # file, unchanged.
         _guidance_tdmoe = os.path.join(result_dir,
                                       "guidance_LinkTDMOE.csv")
+        os.makedirs(result_dir, exist_ok=True)
         shutil.copy(tdmoe_path, _guidance_tdmoe)
         print("saved Step-1 TDLinkMOE to %s (%.1f GB)"
               % (_guidance_tdmoe,
@@ -1172,6 +1280,13 @@ def main(argv=None):
         template_path, input_agent_path, meta["agent_col"], meta["path_col"],
         {a: p[0] for a, p in rt_paths.items()},
     )
+    # Persist the guidance routes BEFORE the Step-2 run: if Step 2
+    # fails, the routes (the expensive part to recompute, and what a
+    # recovery needs) are already on disk. write_outputs rewrites the
+    # identical file after a healthy Step 2.
+    _routes_path = write_routes_file(result_dir, sigma, rt_paths,
+                                     template_df, meta)
+    print("step 2: guidance routes written to %s" % _routes_path)
     print("step 2: running DTALite ...")
     run_dtalite(data_dir, engine=args.engine, iteration=2)
 
@@ -1185,18 +1300,24 @@ def main(argv=None):
     # block only copies output_LinkMOE.csv into the result dir.
     os.makedirs(result_dir, exist_ok=True)
     predicted_src = os.path.join(data_dir, "output_LinkMOE.csv")
-    if not os.path.isfile(predicted_src):
+    if not _csv_has_data_row(predicted_src):
         raise ScenarioError(
-            "%s not found after Step 2; "
+            "%s missing/header-only after Step 2; "
             "predicted link volumes not saved for Test 6" % predicted_src)
     shutil.copy(predicted_src,
                 os.path.join(result_dir, "predicted_LinkMOE.csv"))
     print("saved predicted link volumes to %s"
           % os.path.join(result_dir, "predicted_LinkMOE.csv"))
 
-    vehicle_hours, n_simulated, n_wu_c, n_ee_c = read_vehicle_hours(
-        os.path.join(data_dir, "output_agent.csv")
-    )
+    vehicle_hours, n_simulated, n_wu_c, n_ee_c, _vh_counts = \
+        read_vehicle_hours(os.path.join(data_dir, "output_agent.csv"),
+                           return_counts=True)
+    print("vehicle-hours counts: launched_internal=%d "
+          "completed_internal=%d missing_internal=%d"
+          % (_vh_counts["launched_internal"],
+             _vh_counts["completed_internal"],
+             _vh_counts["missing_internal"]))
+    rt_stats.update(_vh_counts)
     rt_stats["n_background_wu"] = n_wu_c
     rt_stats["n_background_ee"] = n_ee_c
     routes_path, summary_path, per_agent_min, pct_diff = write_outputs(

@@ -251,7 +251,8 @@ def main():
         od[pair] += v
         entry[(entry_node[route[0]], pair[0])] += v
     print(f"\nEE total: {total:,.0f} agents/hour. The code draws EE "
-          f"uniformly over 960-1080, so use --ee-agents {round(2 * total)}")
+          f"uniformly over 900-1080 (3 hours), so use "
+          f"--ee-agents {round(3 * total)}")
     print("\nEntry volumes per hour (boundary scale is the observed "
           "directional volume, all traffic):")
     for (name, zone), v in sorted(entry.items()):

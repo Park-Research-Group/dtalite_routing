@@ -185,7 +185,11 @@ def run_dtalite_call(cmd, cwd=None, timeout=None, stdout=None,
     resource_profiler.snapshot(phase + "_before", iteration=iteration)
     _t0 = time.time()
     proc = subprocess.Popen(cmd, **kwargs)
-    sampler = resource_profiler.ChildSampler(proc.pid).start()
+    try:
+        sampler = resource_profiler.ChildSampler(proc.pid).start()
+    except BaseException:
+        _kill_process_tree(proc)
+        raise
     try:
         returncode = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -193,6 +197,16 @@ def run_dtalite_call(cmd, cwd=None, timeout=None, stdout=None,
         resource_profiler.snapshot(phase + "_after", iteration=iteration,
                                    duration_s=time.time() - _t0,
                                    timed_out=True, **sampler.stop())
+        raise
+    except BaseException:
+        # Ctrl+C / SystemExit: never leave the DTALite tree running
+        # behind a dead parent (it would keep writing outputs into a
+        # sandbox the next run may reuse, and hold the files open).
+        _kill_process_tree(proc)
+        try:
+            sampler.stop()
+        except Exception:
+            pass
         raise
     resource_profiler.snapshot(phase + "_after", iteration=iteration,
                                duration_s=time.time() - _t0,
@@ -213,16 +227,41 @@ STALE_OUTPUTS = ("output_agent.csv", "output_link.csv",
 def clear_stale_outputs(data_dir="DTALite_Files"):
     """Delete stale DTALite outputs (output_*.csv) in data_dir.
 
-    Returns the list of removed paths. Missing files are fine.
+    Returns the list of removed paths. Missing files are fine, but a
+    file that exists and cannot be removed raises OSError: silently
+    leaving it would let a failed call's stale outputs pass the
+    freshness check as if they were fresh.
     """
     removed = []
     for path in glob.glob(os.path.join(data_dir, "output_*.csv")):
         try:
             os.remove(path)
-            removed.append(path)
-        except OSError:
-            pass
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise OSError(
+                "could not delete stale DTALite output %s: %s; refusing "
+                "to run, since the leftover could be mistaken for fresh "
+                "results" % (path, exc))
+        removed.append(path)
     return removed
+
+
+def _has_data_row(path):
+    """True when a CSV file holds at least one non-blank line after
+    its header. Streamed in binary chunks and stops at the first data
+    line, so a multi-GB output_agent.csv costs two line reads."""
+    try:
+        with open(path, "rb") as f:
+            header = f.readline()
+            if not header.strip():
+                return False
+            for line in f:
+                if line.strip().strip(b","):
+                    return True
+    except OSError:
+        return False
+    return False
 
 
 def check_dtalite_outputs(label, log_path, since=None):
@@ -239,11 +278,13 @@ def check_dtalite_outputs(label, log_path, since=None):
     """
     for _name in ("output_agent.csv", "output_LinkTDMOE.csv"):
         _path = os.path.join("DTALite_Files", _name)
-        if (not os.path.exists(_path)) or os.path.getsize(_path) == 0:
+        if (not os.path.exists(_path)) or os.path.getsize(_path) == 0 \
+                or not _has_data_row(_path):
             raise RuntimeError(
-                "DTALite wrote an empty %s after %s. The exe exits 0 even "
-                "when it stops mid-assignment, so this means the run stopped "
-                "early -- see %s for the exe's own stop message."
+                "DTALite wrote an empty/header-only %s after %s. The exe "
+                "exits 0 even when it stops mid-assignment (and on input "
+                "rejection), so this means the run stopped early -- see "
+                "%s for the exe's own stop message."
                 % (_name, label, log_path)
             )
         if since is not None and os.path.getmtime(_path) < since - 2:

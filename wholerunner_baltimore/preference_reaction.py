@@ -264,7 +264,8 @@ def read_network(xlsx_path):
         a, b = int(row[0]), int(row[1])
         length, speed = float(row[2]), float(row[3])
         ff = length / speed * 60.0 if speed > 0 else float("nan")
-        links[(a, b)] = (length, ff)
+        if (a, b) not in links:   # duplicate directed link: first wins
+            links[(a, b)] = (length, ff)
     if not links:
         fail("no usable links parsed from %s (B90:E165)" % xlsx_path)
     return links
@@ -314,9 +315,16 @@ def read_users_csv(data_dir):
     with open(path, newline="", encoding="utf-8-sig") as fh:
         for row in _csv.DictReader(fh):
             try:
-                prefs[int(float(row["agent_id"]))] = int(float(row["pref"]))
+                aid = int(float(row["agent_id"]))
+                pref = int(float(row["pref"]))
             except (TypeError, ValueError, KeyError):
                 fail("bad row in agent_weights.csv: %r" % (row,))
+            if pref < 1:
+                fail("preference must be 1-based, got %d for agent %d "
+                     "in agent_weights.csv" % (pref, aid))
+            if aid in prefs:
+                fail("duplicate agent_id %d in agent_weights.csv" % aid)
+            prefs[aid] = pref
     if not prefs:
         fail("no agents in agent_weights.csv")
     return prefs
@@ -491,7 +499,7 @@ def read_choice_set(data_dir):
     return np.array(rl_rows, dtype=float), od_routes
 
 
-def read_link_times(data_dir, guidance_csv=None):
+def read_link_times(data_dir, guidance_csv=None, needed_ts=None):
     """Travel time per directed link per timestamp, from the GUIDANCE run.
 
     Returns ({(from, to, ts): travel_time_in_min}, source path), from
@@ -542,6 +550,7 @@ def read_link_times(data_dir, guidance_csv=None):
         i_tt = names.index("travel_time_in_min")
         tt = {}
         n_rows = 0
+        n_kept = 0
         for row in reader:
             n_rows += 1
             try:
@@ -553,11 +562,26 @@ def read_link_times(data_dir, guidance_csv=None):
                 continue
             if not np.isfinite(val):
                 continue
+            # Memory filter: the tournament looks up link times at an
+            # internal agent's departure timestamp, exact or via the
+            # containing TD bin, so keep needed timestamps plus bin
+            # starts that could contain one (start <= latest needed
+            # and start + 300 > earliest needed; 300 min is the
+            # coarsest aggregation in use). needed_ts=None keeps all.
+            if needed_ts is not None and ts not in needed_ts and not (
+                    min(needed_ts) - 300 < ts <= max(needed_ts)):
+                continue
+            n_kept += 1
             tt[(a, b, ts)] = val
     if n_rows == 0:
         fail("no data rows in %s" % path)
     if not tt:
         fail("no usable travel times in %s" % path)
+    print("link times: kept %d of %d rows (%d cells)%s"
+          % (n_kept, n_rows, len(tt),
+             "" if needed_ts is None else
+             " after needed-timestamp filter (%d timestamps)"
+             % len(needed_ts)))
     return tt, path
 
 
@@ -817,6 +841,31 @@ class AttributeCache:
         self.observed = observed        # (od, r, ts) -> (tt_mean, pltt_max)
         self.cache = {}
         self._warned_missing = set()
+        # Pricing counters (fixB certain): TD hit rate and how often
+        # non-finite attributes had to be filtered.
+        self.stats = {"td_hits": 0, "td_bin_hits": 0, "td_misses_ff": 0,
+                      "missing_link": 0, "nonfinite_attr": 0}
+        # Bin-aware TD index (fixB comprehensive): LinkTDMOE
+        # timestamps are bin starts; a departure inside a coarse bin
+        # (e.g. 300-min aggregation) has no exact-timestamp row and
+        # used to fall back to free-flow for every link.
+        import bisect as _bisect
+        self._bisect = _bisect
+        _per_link = {}
+        _starts = set()
+        for (_a, _b, _ts), _val in link_tt_ts.items():
+            if _val is None or not np.isfinite(_val):
+                continue
+            _per_link.setdefault((_a, _b), []).append((int(_ts), float(_val)))
+            _starts.add(int(_ts))
+        self._td_bins = {}
+        for _link, _rows in _per_link.items():
+            _rows.sort()
+            self._td_bins[_link] = ([r[0] for r in _rows],
+                                    [r[1] for r in _rows])
+        _ordered = sorted(_starts)
+        _gaps = [y - x for x, y in zip(_ordered[:-1], _ordered[1:]) if y > x]
+        self._td_bin_width = min(_gaps) if _gaps else None
         # Pessimistic fallback for a link missing from both tables:
         # the free-flow time of the slowest link in the network.
         # (The UE scores a missing link as infinite time, which is
@@ -831,11 +880,24 @@ class AttributeCache:
 
     def link_time(self, a, b, ts):
         tt = self.link_tt_ts.get((a, b, ts))
-        if tt is not None:
+        if tt is not None and np.isfinite(tt):
+            self.stats["td_hits"] += 1
             return tt
+        if tt is not None:
+            self.stats["nonfinite_attr"] += 1
+        _entry = self._td_bins.get((a, b))
+        if _entry is not None:
+            _starts, _vals = _entry
+            _i = self._bisect.bisect_right(_starts, int(ts)) - 1
+            if _i >= 0 and (self._td_bin_width is None
+                            or ts < _starts[_i] + self._td_bin_width):
+                self.stats["td_bin_hits"] += 1
+                return _vals[_i]
+        self.stats["td_misses_ff"] += 1
         info = self.link_info.get((a, b))
         if info is not None and np.isfinite(info[1]):
             return info[1]
+        self.stats["missing_link"] += 1
         # Missing from both tables: score the slowest link's free-flow
         # time (pessimistic, finite) and warn once per link, like the
         # UE's route_time does for the same case.
@@ -858,6 +920,9 @@ class AttributeCache:
         for a, b in links:
             info = self.link_info.get((a, b))
             seg_len = info[0] if info is not None else 0.0
+            if not np.isfinite(seg_len) or seg_len < 0:
+                self.stats["nonfinite_attr"] += 1
+                seg_len = 0.0
             seg_tt = self.link_time(a, b, ts)
             length += seg_len
             tt_sum += seg_tt
@@ -871,13 +936,56 @@ class AttributeCache:
                     mpg = MPG_MID
                 fuel += seg_len / mpg * GAS_PRICE
         obs = self.observed.get(key)
-        if obs is not None:
+        if obs is not None and np.all(np.isfinite(obs)):
             tt_val, pltt_val = obs
         else:
+            if obs is not None:
+                self.stats["nonfinite_attr"] += 1
             tt_val, pltt_val = tt_sum, tt_sum
-        vec = np.array([length, tt_val, pltt_val, fuel, float(len(links))])
+        vec = np.array([length, tt_val, pltt_val, fuel, float(len(links))],
+                       dtype=float)
+        if not np.all(np.isfinite(vec)):
+            # Filter poisoned attributes to the link-sum values rather
+            # than letting NaN/inf decide the tournament silently.
+            self.stats["nonfinite_attr"] += int(
+                np.sum(~np.isfinite(vec)))
+            vec = np.where(np.isfinite(vec), vec,
+                           np.array([0.0, tt_sum, tt_sum, 0.0,
+                                     float(len(links))]))
         self.cache[key] = vec
         return vec
+
+
+TOURNAMENT_COUNTERS = {"nonfinite_ojvalue": 0}
+
+
+def _ojvalue_dataset2(diff, wrow, meanstd2, intercept=0.0):
+    """Dataset-2 standardized tournament value (fixB comprehensive).
+
+    meanstd2's std row has a zero at index 3 (fuel cost): the old
+    (diff-mean)/0 produced inf (or NaN for 0/0), so the fuel term --
+    with a nonzero mean -- decided or poisoned every dataset-2
+    comparison regardless of the other attributes. A zero-std
+    attribute carries no standardization scale, so its term is
+    dropped (contributes 0) instead of dividing by zero."""
+    diff = np.asarray(diff, dtype=float)
+    means = np.asarray(meanstd2[0, :], dtype=float)
+    stds = np.asarray(meanstd2[1, :], dtype=float)
+    bscale = np.zeros_like(diff)
+    nz = stds != 0
+    bscale[nz] = (diff[nz] - means[nz]) / stds[nz]
+    return float(np.sum(bscale * np.asarray(wrow, dtype=float)) + intercept)
+
+
+def _choice_from_ojvalue(ojvalue):
+    """Tournament choice by sign: 0 (challenger) iff ojvalue < 0.
+
+    For finite ojvalue this is exactly abs(oj-1) > abs(oj+1). The
+    sign form also decides +-inf correctly; NaN (poisoned attributes
+    upstream) keeps the champion (choice 1) instead of the old
+    abs() comparison's accidental outcome."""
+    return 0 if ojvalue < 0 else 1
+
 
 
 def tournament(od_idx, route_ids, wrow, dataset2, attr_cache, od_routes,
@@ -912,10 +1020,14 @@ def tournament(od_idx, route_ids, wrow, dataset2, attr_cache, od_routes,
         b0 = attr_cache.get(od_idx, r, od_routes[r], ts)
         diff = b1 - b0
         if dataset2:
-            # Matches v9/MATLAB: the zero std at index 3 divides to inf
-            # (0/0 to nan); the warning is suppressed exactly as v9 does.
-            with np.errstate(divide="ignore", invalid="ignore"):
-                bscale = (diff - meanstd2[0, :]) / meanstd2[1, :]
+            # Zero-std (fuel) term dropped; see _ojvalue_dataset2.
+            ojvalue = _ojvalue_dataset2(diff, wrow, meanstd2)
+            if not np.isfinite(ojvalue):
+                TOURNAMENT_COUNTERS["nonfinite_ojvalue"] += 1
+            if _choice_from_ojvalue(ojvalue) != 1:
+                champion = r
+                b1 = b0
+            continue
         elif standardize:
             if meanstd28 is None:
                 fail("standardize=True requires meanstd28 "
@@ -928,7 +1040,9 @@ def tournament(od_idx, route_ids, wrow, dataset2, attr_cache, od_routes,
             # lines are commented out in matlab_fixed/comassignment.m).
             bscale = diff
         ojvalue = float(np.sum(bscale * wrow))
-        choice = 0 if abs(ojvalue - 1) > abs(ojvalue + 1) else 1
+        if not np.isfinite(ojvalue):
+            TOURNAMENT_COUNTERS["nonfinite_ojvalue"] += 1
+        choice = _choice_from_ojvalue(ojvalue)
         if choice != 1:
             champion = r
             b1 = b0
@@ -976,10 +1090,16 @@ def write_input_agent(template_path, out_path, actual):
             # tournament winners carry distributed endpoints that
             # differ from the template row's). Rewrite both endpoint
             # columns from the actual path, as scenarios_ue does.
-            from_col = (names.index("from_origin_node_id")
-                        if "from_origin_node_id" in names else None)
-            to_col = (names.index("to_destination_node_id")
-                      if "to_destination_node_id" in names else None)
+            # Fail if the endpoint columns are absent (fixB certain):
+            # silently skipping the rewrite is exactly how a template
+            # with mismatched endpoints reaches DTALite and gets the
+            # whole agent file rejected at load.
+            for _col in ("from_origin_node_id", "to_destination_node_id"):
+                if _col not in names:
+                    fail("column '%s' not found in %s; cannot rewrite "
+                         "path endpoints" % (_col, template_path))
+            from_col = names.index("from_origin_node_id")
+            to_col = names.index("to_destination_node_id")
             width = len(header)
             folder = os.path.dirname(os.path.abspath(out_path))
             os.makedirs(folder, exist_ok=True)
@@ -999,11 +1119,14 @@ def write_input_agent(template_path, out_path, actual):
                              % (row[id_col], template_path))
                     if aid not in actual:
                         fail("no actual route for agent_id %d" % aid)
-                    row[path_col] = normalize_path(actual[aid])
-                    if from_col is not None:
-                        row[from_col] = str(actual[aid][0])
-                    if to_col is not None:
-                        row[to_col] = str(actual[aid][-1])
+                    _nodes = actual[aid]
+                    if len(_nodes) < 2 or _nodes[0] < 1 or _nodes[-1] < 1:
+                        fail("agent %d actual path %r has invalid "
+                             "endpoints (need >= 2 nodes, endpoints >= 1)"
+                             % (aid, _nodes))
+                    row[path_col] = normalize_path(_nodes)
+                    row[from_col] = str(_nodes[0])
+                    row[to_col] = str(_nodes[-1])
                     writer.writerow(row[:width])
         os.replace(tmp_path, out_path)
         tmp_path = None
@@ -1036,6 +1159,27 @@ def dtalite_command(data_dir, exe_override):
          "plus wine)" % data_dir)
 
 
+def _verify_reaction_outputs(data_dir, since, engine_label, suffix):
+    """Fail unless output_agent.csv and output_LinkMOE.csv hold data
+    rows written by this call (header-only = input rejection)."""
+    for name in (AGENT_OUTPUT, "output_LinkMOE.csv"):
+        p = os.path.join(data_dir, name)
+        has_row = False
+        if os.path.isfile(p) and os.path.getsize(p) > 0:
+            with open(p, "rb") as fh:
+                if fh.readline().strip():
+                    for line in fh:
+                        if line.strip().strip(b","):
+                            has_row = True
+                            break
+        if not has_row:
+            fail("%s rc=0 but %s missing/header-only%s"
+                 % (engine_label, name, suffix))
+        if since is not None and os.path.getmtime(p) < since - 2:
+            fail("%s rc=0 but %s is stale (predates the call)%s"
+                 % (engine_label, name, suffix))
+
+
 def run_dtalite(data_dir, exe_override, timeout, engine=None):
     """Run DTALite once; fail fast with a clear error on any failure."""
     if _engine_mod.resolve(engine) == "pysim":
@@ -1046,12 +1190,21 @@ def run_dtalite(data_dir, exe_override, timeout, engine=None):
         if exe_override:
             fail("--exe is a DTALite executable override and cannot be "
                  "combined with --engine pysim")
+    _engine = _engine_mod.resolve(engine)
+    cmd = None
+    if _engine != "pysim":
+        # Resolve the executable before deleting stale outputs, so a
+        # missing-exe run cannot destroy prior outputs and then fail.
+        cmd = dtalite_command(data_dir, exe_override)
     for name in STALE_OUTPUTS:
         p = os.path.join(data_dir, name)
         if os.path.isfile(p):
-            os.remove(p)
+            try:
+                os.remove(p)
+            except OSError as exc:
+                fail("could not delete stale %s: %s; refusing to run"
+                     % (p, exc))
             print("removed stale %s" % name)
-    _engine = _engine_mod.resolve(engine)
     if _engine == "pysim":
         print("running PySim (%s) ..." % " ".join(
             _engine_mod.pysim_command(data_dir)))
@@ -1061,8 +1214,8 @@ def run_dtalite(data_dir, exe_override, timeout, engine=None):
         except RuntimeError as exc:
             fail(str(exc))
         print("PySim finished in %.0f s" % (time.time() - t0))
+        _verify_reaction_outputs(data_dir, t0, "PySim", "")
         return
-    cmd = dtalite_command(data_dir, exe_override)
     print("running DTALite (%s) ..." % " ".join(cmd))
     t0 = time.time()
     try:
@@ -1087,21 +1240,14 @@ def run_dtalite(data_dir, exe_override, timeout, engine=None):
         fail("DTALite exited with code %d: %s (log: %s)"
              % (proc.returncode, detail, log_path))
     print("DTALite finished in %.0f s" % (time.time() - t0))
-    for name in (AGENT_OUTPUT, "output_LinkMOE.csv"):
-        p = os.path.join(data_dir, name)
-        empty = not os.path.isfile(p) or os.path.getsize(p) == 0
-        if not empty and name == AGENT_OUTPUT:
-            with open(p, "r", newline="") as fh:
-                next(fh, None)
-                empty = next(fh, None) is None  # header only: 0 agents
-        if empty:
-            detail = tail[-1] if tail else "no output captured"
-            fail("DTALite rc=0 but %s missing/empty -- agent file "
-                 "rejected at load? last DTALite line: %s (log: %s)"
-                 % (name, detail, log_path))
+    detail = tail[-1] if tail else "no output captured"
+    _verify_reaction_outputs(
+        data_dir, t0, "DTALite",
+        " -- agent file rejected at load? last DTALite line: %s "
+        "(log: %s)" % (detail, log_path))
 
 
-def vehicle_hours(data_dir):
+def vehicle_hours(data_dir, return_counts=False):
     """Total vehicle-hours from the actual run's output_agent.csv.
 
     Ragged rows are aligned to the header width (trailing empties
@@ -1132,7 +1278,7 @@ def vehicle_hours(data_dir):
     width = len(_header)
     _i_aid = _names.index("agent_id")
     _i_tt = _names.index("travel_time_in_min")
-    _aids_raw, _tt_raw = [], []
+    _aids_raw, _tt_raw, _flag_raw = [], [], []
     for row in _rows:
         row = list(row)
         while len(row) > width and row[-1].strip() == "":
@@ -1143,14 +1289,25 @@ def vehicle_hours(data_dir):
             row.append("")
         _aids_raw.append(row[_i_aid])
         _tt_raw.append(row[_i_tt])
+        _flag_raw.append(row[_names.index("complete_flag")]
+                         if "complete_flag" in _names else "c")
     _fh.close()
+    # Completed-internal only (fixB comprehensive): rows whose
+    # complete_flag does not mark completion are excluded from
+    # vehicle-hours even when they carry a partial travel time.
+    _i_flag = _names.index("complete_flag") if "complete_flag" in _names else None
     df = pd.DataFrame({"agent_id": _aids_raw,
                        "travel_time_in_min": _tt_raw})
     _aids = pd.to_numeric(df["agent_id"], errors="coerce")
     n_int_c, n_ee_c, n_wu_c = count_agent_bands(_aids.dropna())
     internal = _aids < BACKGROUND_ID_MIN
-    minutes = pd.to_numeric(df.loc[internal, "travel_time_in_min"],
-                            errors="coerce")
+    _completed = pd.Series(
+        [str(v).strip().lower() in
+         ("c", "complete", "completed", "1", "true", "yes")
+         for v in _flag_raw], index=df.index)
+    minutes = pd.to_numeric(
+        df.loc[internal & _completed, "travel_time_in_min"],
+        errors="coerce")
     n_bad = int(minutes.isna().sum())
     if n_bad:
         print("WARNING: %d internal agent(s) have a non-numeric travel "
@@ -1160,7 +1317,17 @@ def vehicle_hours(data_dir):
     total_min = float(valid.sum())
     n = int(valid.shape[0])
     per_agent = total_min / n if n else 0.0
-    return total_min / 60.0, per_agent, n, n_wu_c, n_ee_c
+    # Reporting counts only (fixB certain): launched internal rows in
+    # the output, completed (finite travel time) internal, and the
+    # missing/incomplete remainder. The veh-hours definition above is
+    # unchanged.
+    counts = {"launched_internal": int(internal.sum()),
+              "completed_internal": n,
+              "missing_internal": int(internal.sum()) - n,
+              "nonfinite_internal": n_bad,
+              "incomplete_internal": int((internal & ~_completed).sum())}
+    out = (total_min / 60.0, per_agent, n, n_wu_c, n_ee_c)
+    return out + (counts,) if return_counts else out
 
 
 # ---------------------------------------------------------------------------
@@ -1199,16 +1366,25 @@ def parse_args(argv):
                         "Falls, 7200 Baltimore, or DTALITE_CALL_TIMEOUT_S -- "
                         "a 700k-agent Baltimore iteration ran ~58 min with "
                         "emissions on, so the old caps had no margin)")
-    p.add_argument("--standardize", dest="standardize", action="store_true",
-                   default=True,
-                   help="standardize dataset-28 tournament diffs with "
-                        "meanstd28 (UE-folder convention; default -- the "
-                        "convention behind Test 4's 66.54%% target)")
-    p.add_argument("--no-standardize", dest="standardize",
-                   action="store_false",
-                   help="use raw diffs for dataset-28 agents (Proposed-folder "
-                        "convention; for the direction-of-effect experiment)")
+    # Explicit choice (fixB comprehensive): callers must be able to
+    # state the convention in the command line / manifest instead of
+    # relying on this default. DECISION NEEDED (Eli/Park): predict
+    # phase (assignment.py) uses RAW diffs for dataset-28 while this
+    # reaction defaults to meanstd28; unifying to one convention is
+    # result-changing and not decided here -- default keeps current
+    # behavior, wholerunner passes the choice explicitly.
+    p.add_argument("--standardize", dest="standardize_mode", nargs="?",
+                   const="meanstd28", default="meanstd28",
+                   choices=["meanstd28", "raw"],
+                   help="dataset-28 tournament standardization: "
+                        "meanstd28 (UE-folder convention, default -- "
+                        "behind Test 4's 66.54%% target) or raw "
+                        "(Proposed-folder convention)")
+    p.add_argument("--no-standardize", dest="standardize_mode",
+                   action="store_const", const="raw",
+                   help="alias for --standardize raw")
     args = p.parse_args(argv)
+    args.standardize = (args.standardize_mode == "meanstd28")
     if not args.data_dir:
         p.error("--data-dir is required: pass a writable sandbox copy of the DTALite inputs (DTALite_Files/ is read-only)")
     return args
@@ -1251,23 +1427,27 @@ def main(argv=None):
                                  else read_choice_set(data_dir))
     resource_profiler.snapshot("choice_set_loaded",
                                duration_s=time.time() - t_start)
+    print("loading guidance and agent ODs ...")
+    guidance = read_guidance(args.guidance_csv)
+    agent_ods, template_paths, departures, template_path = \
+        read_agent_template(data_dir)
+    # Needed TD timestamps: internal agents' departure minutes, the
+    # only timestamps AttributeCache ever queries (result-identical
+    # memory filter; the Baltimore Step-1 file is ~17.8M rows).
+    _needed_ts = {int(np.floor(departures[aid]))
+                  for aid in agent_ods if not is_background_agent(aid)}
     print("loading link travel times ...")
     # From the GUIDANCE run's outputs: read before the reaction run
     # overwrites the DTALite output files. v1.1: for Baltimore RT
     # jobs this is the Step-1 sigma-minute file saved next to the
     # guidance CSV (guidance_LinkTDMOE.csv); otherwise the Step-2
     # file in the data dir (Sioux Falls RT, all UE jobs).
-    link_tt, link_tt_source = read_link_times(data_dir,
-                                              args.guidance_csv)
+    link_tt, link_tt_source = read_link_times(
+        data_dir, args.guidance_csv, needed_ts=_needed_ts)
     print("loading guidance-run agent observations ...")
     observed, n_obs_rows, n_unmatched, n_obs_bg = read_agent_observations(
         data_dir, od_routes,
         fallback_dir=os.path.dirname(os.path.abspath(args.guidance_csv)))
-    print("loading guidance and agent ODs ...")
-    guidance = read_guidance(args.guidance_csv)
-    agent_ods, template_paths, departures, template_path = \
-        read_agent_template(data_dir)
-
     n_agents = len(agent_ods)
     n_int, n_ee, n_wu = count_agent_bands(agent_ods)
     # Frozen background (v1.2): agent_weights.csv need only cover the
@@ -1276,6 +1456,26 @@ def main(argv=None):
     if len(prefs) < n_int:
         fail("sheet 'users' has %d rows but demand has %d internal agents"
              % (len(prefs), n_int))
+    # Pref coverage + bounds up front (fixB certain), not discovered
+    # one agent at a time inside the tournament loop.
+    _internal_ids = [aid for aid in agent_ods
+                     if not is_background_agent(aid)]
+    _missing_pref = [aid for aid in _internal_ids if aid not in prefs]
+    if _missing_pref:
+        fail("%d internal agent(s) missing from preferences, e.g. %s"
+             % (len(_missing_pref), _missing_pref[:5]))
+    _bad_pref = [(aid, prefs[aid]) for aid in _internal_ids
+                 if prefs[aid] < 1 or prefs[aid] - 1 >= len(realweights)]
+    if _bad_pref:
+        fail("%d internal agent(s) with pref outside 1..%d, e.g. %s"
+             % (len(_bad_pref), len(realweights), _bad_pref[:5]))
+    _n_dataset2 = sum(1 for aid in _internal_ids
+                      if prefs[aid] >= DATASET2_CUTOFF)
+    log_lines.append("pref coverage          : %d/%d internal agents "
+                     "(%d dataset-2, %d dataset-28)"
+                     % (len(_internal_ids) - len(_missing_pref),
+                        len(_internal_ids), _n_dataset2,
+                        len(_internal_ids) - _n_dataset2))
 
     log_lines.append("agents in demand file : %d" % n_agents)
     log_lines.append("background frozen      : %d warmup + %d EE (template paths)"
@@ -1290,10 +1490,11 @@ def main(argv=None):
                      "from %d guidance agents (%d unmatched paths, "
                      "%d background skipped)"
                      % (len(observed), n_obs_rows, n_unmatched, n_obs_bg))
-    log_lines.append("standardization        : %s"
-                     % ("meanstd28 (UE-folder convention)"
+    log_lines.append("standardization        : --standardize %s (%s)"
+                     % (args.standardize_mode,
+                        "meanstd28, UE-folder convention"
                         if args.standardize
-                        else "raw diffs (Proposed-folder convention)"))
+                        else "raw diffs, Proposed-folder convention"))
     log_lines.append("weights                : realweights (TRUE preferences, "
                      "cols J:O); predict phase used estimated cols A:F")
 
@@ -1390,7 +1591,10 @@ def main(argv=None):
             n_guided += 1
             n_satisfied += sat
             rows.append((aid, g, actual_path, str(sat)))
-    satisfaction = 100.0 * n_satisfied / n_guided if n_guided else 0.0
+    # Unified denominator (fixB comprehensive): launched internal
+    # agents; missing guidance counts as unsatisfied instead of
+    # shrinking the denominator (matches wholerunner.satisfaction).
+    satisfaction = 100.0 * n_satisfied / n_int if n_int else 0.0
     log_lines.append("tournament run for     : %d agents" % n_tournament)
     log_lines.append("no choice-set OD       : %d agents (kept guidance path)"
                      % n_no_choice_set)
@@ -1433,17 +1637,28 @@ def main(argv=None):
     run_dtalite(data_dir, args.exe, args.timeout, args.engine)
     log_lines.append("DTALite finished (rc=0)")
 
-    vh, per_agent_min, n_out, n_wu_c, n_ee_c = vehicle_hours(data_dir)
+    vh, per_agent_min, n_out, n_wu_c, n_ee_c, vh_counts = vehicle_hours(
+        data_dir, return_counts=True)
 
     summary_path = os.path.join(result_dir, "reaction_summary.txt")
     lines = list(log_lines)
     lines.append("")
     lines.append("satisfaction: %d / %d = %.2f%%"
-                 % (n_satisfied, n_guided, satisfaction))
+                 % (n_satisfied, n_int, satisfaction))
     if args.target_satisfaction is not None:
         lines.append("Bingrong target: %.2f%%  (diff %+.2f pp)"
                      % (args.target_satisfaction,
                         satisfaction - args.target_satisfaction))
+    lines.append("satisfaction counts    : launched_internal=%d "
+                 "guided=%d missing_guidance=%d satisfied=%d"
+                 % (n_int, n_guided, n_int - n_guided, n_satisfied))
+    lines.append("vehicle-hours counts   : launched_internal=%d "
+                 "completed_internal=%d missing_internal=%d"
+                 % (vh_counts["launched_internal"],
+                    vh_counts["completed_internal"],
+                    vh_counts["missing_internal"]))
+    lines.append("pricing counters       : cache=%s tournament=%s"
+                 % (cache.stats, dict(TOURNAMENT_COUNTERS)))
     lines.append("vehicle-hours (actual run): %.2f" % vh)
     lines.append("background completed   : %d warmup + %d EE (frozen; excluded "
                  "from satisfaction/vehicle-hours)" % (n_wu_c, n_ee_c))

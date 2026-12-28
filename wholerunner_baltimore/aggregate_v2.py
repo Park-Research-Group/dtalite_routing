@@ -160,6 +160,16 @@ def read_seed_summary(path):
             mpr = cell("mpr")
             if test == "" and method == "":
                 continue  # blank line
+            status = cell("status").lower()
+            if status and status != "ok":
+                # Partial/failed rows are records, not results:
+                # averaging them in would silently dilute the means
+                # with incomplete metrics.
+                print("WARNING: %s: skipping status=%s row test=%s "
+                      "level=%s method=%s mpr=%s"
+                      % (path, status, test, level, method, mpr),
+                      file=sys.stderr)
+                continue
             group = (test, level, method, mpr)
             if group in groups:
                 print("WARNING: %s: duplicate row for test=%s level=%s "

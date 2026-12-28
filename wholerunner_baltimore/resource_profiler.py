@@ -405,47 +405,99 @@ class ChildSampler:
                 "child_samples": self.samples}
 
 
+def _kill_child_tree(proc):
+    """Kill proc and its descendants, scoped to proc's own PID tree.
+
+    Never kills by image name (sibling jobs run their own DTALite).
+    Windows: taskkill /F /PID <pid> /T. POSIX: run_subprocess starts
+    the child in its own session, so killpg targets only its group
+    (a wine wrapper's DTALite grandchild included)."""
+    import signal
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/PID", str(proc.pid), "/T"],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30)
+        else:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _drain_after_kill(proc, input_data=None):
+    """communicate() after a tree kill, with its own timeout: a
+    grandchild that survived and still holds the stdout pipe would
+    otherwise hang communicate() forever. Returns (stdout, stderr),
+    either possibly None when the drain itself timed out."""
+    try:
+        return proc.communicate(input=input_data, timeout=30)
+    except Exception:
+        try:
+            proc.wait(timeout=30)
+        except Exception:
+            pass
+        return None, None
+
+
 def run_subprocess(cmd, phase="dtalite", iteration=None, **kwargs):
     """subprocess.run with a snapshot on each side of the call.
 
-    With profiling off this is subprocess.run itself, untouched.  With
-    it on, the call goes through Popen so the sampler can watch the
-    child, and the timeout handling mirrors subprocess.run: kill the
-    child, wait for it, then raise TimeoutExpired with whatever output
-    had been captured.  Callers keep the exceptions they already catch.
+    The call always goes through Popen (profiling on or off) so the
+    child starts in its own process group/session and a timeout or
+    Ctrl+C kills the whole tree -- a wine wrapper or shell shim must
+    not leave a DTALite grandchild running -- instead of only the
+    direct child, which is all subprocess.run kills. Semantics mirror
+    subprocess.run: check/timeout/input/capture_output are honoured,
+    TimeoutExpired carries whatever output had been captured, and
+    callers keep the exceptions they already catch. Snapshots are
+    still written only when profiling is enabled.
     """
-    if not enabled():
-        return subprocess.run(cmd, **kwargs)
     check = kwargs.pop("check", False)
     timeout = kwargs.pop("timeout", None)
     input_data = kwargs.pop("input", None)
     if kwargs.pop("capture_output", False):
         kwargs.setdefault("stdout", subprocess.PIPE)
         kwargs.setdefault("stderr", subprocess.PIPE)
+    if sys.platform == "win32":
+        kwargs.setdefault("creationflags",
+                          subprocess.CREATE_NEW_PROCESS_GROUP)
+    else:
+        kwargs.setdefault("start_new_session", True)
     snapshot(phase + "_before", iteration=iteration)
     started = time.time()
     proc = subprocess.Popen(cmd, **kwargs)
-    sampler = ChildSampler(proc.pid).start()
+    try:
+        sampler = ChildSampler(proc.pid).start()
+    except BaseException:
+        _kill_child_tree(proc)
+        _drain_after_kill(proc)
+        raise
     try:
         stdout, stderr = proc.communicate(input=input_data, timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
-        stdout, stderr = proc.communicate()
+        _kill_child_tree(proc)
+        stdout, stderr = _drain_after_kill(proc)
         child = sampler.stop()
         snapshot(phase + "_after", iteration=iteration,
                  duration_s=time.time() - started, timed_out=True, **child)
         raise subprocess.TimeoutExpired(
             proc.args, timeout, output=stdout, stderr=stderr)
     except BaseException:
-        # Ctrl+C lands here. subprocess.run kills the child and waits
-        # for it, so do the same: a killed-but-unwaited child stays a
-        # zombie on POSIX and keeps its handles on Windows, which can
-        # hold the output files the next run wants to overwrite.
-        proc.kill()
-        try:
-            proc.wait(timeout=30)
-        except Exception:
-            pass
+        # Ctrl+C lands here. Kill the whole tree and wait for it: a
+        # killed-but-unwaited child stays a zombie on POSIX and keeps
+        # its handles on Windows, which can hold the output files the
+        # next run wants to overwrite; a surviving grandchild would
+        # keep writing into the sandbox outright.
+        _kill_child_tree(proc)
+        _drain_after_kill(proc)
         sampler.stop()
         raise
     child = sampler.stop()
@@ -457,7 +509,6 @@ def run_subprocess(cmd, phase="dtalite", iteration=None, **kwargs):
     if check:
         result.check_returncode()
     return result
-
 
 def read_records(path):
     records = []

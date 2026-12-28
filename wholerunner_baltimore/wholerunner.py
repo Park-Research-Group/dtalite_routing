@@ -114,6 +114,8 @@ Python 3.9 compatible, stdlib only.
 """
 
 import argparse
+import atexit
+import socket
 import concurrent.futures
 import csv
 import glob
@@ -892,7 +894,29 @@ def count_csv_rows(path):
 _SANDBOX_MUTABLE_FILES = frozenset((
     "DTASettings.txt", "input_demand_file_list.csv",
     "input_agent.csv", "input_agent_initial.csv",
-    "agent_weights.csv"))
+    "agent_weights.csv", "Each iteration.csv"))
+
+
+def _is_sandbox_mutable(base):
+    """True for data-dir files a job may patch/overwrite in place and
+    which therefore must be real copies, never hardlinks into the
+    source data dir: the exact set above plus pattern families --
+    output_* (any extension), input_agent*.csv (template/pool/backup
+    variants the writers replace), iteration_*.csv, DTASettings*
+    backups, and *.log (DTALite/debug logs truncated in place)."""
+    if base in _SANDBOX_MUTABLE_FILES:
+        return True
+    if base.startswith("output_"):
+        return True
+    if base.startswith("input_agent") and base.endswith(".csv"):
+        return True
+    if base.startswith("iteration_") and base.endswith(".csv"):
+        return True
+    if base.startswith("DTASettings"):
+        return True
+    if base.endswith(".log"):
+        return True
+    return False
 
 
 def _link_or_copy(src, dst):
@@ -914,8 +938,7 @@ def _sandbox_copy_function(src, dst):
     """copytree copy_function: hardlink immutable inputs, real-copy
     the mutable set and DTALite outputs (see _SANDBOX_MUTABLE_FILES)."""
     base = os.path.basename(src)
-    if base in _SANDBOX_MUTABLE_FILES or (
-            base.startswith("output_") and base.endswith(".csv")):
+    if _is_sandbox_mutable(base):
         shutil.copy2(src, dst)
     else:
         _link_or_copy(src, dst)
@@ -947,6 +970,21 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
     log("%s: copying DTALite_Files -> sandbox ..." % name)
     shutil.copytree(data_dir, sandbox_data,
                     copy_function=_sandbox_copy_function)
+    # Purge stale result files inherited from the data dir: a previous
+    # run's output_*.csv / logs sitting in the source must never be
+    # collectable as this job's results if the job dies before its
+    # first DTALite call. ("Each iteration.csv" is NOT purged: it is
+    # an input in the msa paths.) Failure to purge is fatal.
+    for _fn in sorted(os.listdir(sandbox_data)):
+        if _fn.startswith("output_") or _fn.endswith(".log"):
+            _p = os.path.join(sandbox_data, _fn)
+            if os.path.isfile(_p):
+                try:
+                    os.remove(_p)
+                except OSError as exc:
+                    raise RuntimeError(
+                        "%s: could not purge stale result file %s: %s"
+                        % (name, _p, exc))
 
     if choice_sets_pkl is not None:
         # Subfolder layout: choice_sets.pkl lives outside the network
@@ -1002,18 +1040,22 @@ def setup_sandbox(name, data_dir, temp_root, scripts, sample_csv=None,
             src = os.path.join(HERE, fn)
         if not os.path.isfile(src):
             raise RuntimeError("required script not found: %s" % src)
-        _link_or_copy(src, os.path.join(sandbox, fn))
+        # Scripts are real copies, never hardlinks: they are small,
+        # and anything that patches/truncates a sandbox script in
+        # place (or a stray editor) must not write through into the
+        # repo copy every other job stages from.
+        shutil.copy2(src, os.path.join(sandbox, fn))
     for fn in ENGINE_FILES:
         src = os.path.join(HERE, fn)
         if not os.path.isfile(src):
             raise RuntimeError("required engine file not found: %s" % src)
-        _link_or_copy(src, os.path.join(sandbox, fn))
+        shutil.copy2(src, os.path.join(sandbox, fn))
     for dirname in ENGINE_DIRS:
         src = os.path.join(HERE, dirname)
         if not os.path.isdir(src):
             raise RuntimeError("required engine dir not found: %s" % src)
         shutil.copytree(src, os.path.join(sandbox, dirname),
-                        copy_function=_link_or_copy)
+                        copy_function=shutil.copy2)
     log("%s: sandbox ready (%s)" % (name, sandbox))
     return sandbox
 
@@ -1169,11 +1211,17 @@ def scenario_commands(method, sandbox, seed, network="siouxfalls",
         # preference-reaction second simulation is not needed and
         # must not be able to fail the calibration job.
         return [(scenario, scenario_desc)]
+    # --standardize stated explicitly (fixB comprehensive): the
+    # reaction convention must be visible in the command/manifest,
+    # not inherited from preference_reaction's default. meanstd28
+    # keeps current behavior; switching to raw (the predict phase's
+    # convention) is an open decision, not a silent default change.
     reaction = [PY, os.path.join(sandbox, "preference_reaction.py"),
                 "--guidance-csv", guidance_csv,
                 "--data-dir", data,
                 "--result-dir", staging,
-                "--network", network, "--engine", engine]
+                "--network", network, "--engine", engine,
+                "--standardize", "meanstd28"]
     # Sioux Falls only: Baltimore has no Bingrong reference targets yet.
     if network != "baltimore":
         reaction += ["--target-satisfaction", str(TARGETS[method])]
@@ -1481,10 +1529,18 @@ def _run_commands(label, sandbox, cmds, tracker, key, parse_line, env=None,
                 logfh.write("### %s\n### cmd: %s\n"
                             % (desc, " ".join(cmd)))
                 logfh.flush()
+                _popen_kw = {}
+                if sys.platform == "win32":
+                    _popen_kw["creationflags"] = \
+                        subprocess.CREATE_NEW_PROCESS_GROUP
+                else:
+                    _popen_kw["start_new_session"] = True
                 try:
                     proc = subprocess.Popen(
                         cmd, cwd=sandbox, env=env,
-                        stdout=logfh, stderr=subprocess.STDOUT)
+                        stdin=subprocess.DEVNULL,
+                        stdout=logfh, stderr=subprocess.STDOUT,
+                        **_popen_kw)
                 except OSError as e:
                     if tracker:
                         tracker.finish(key, False)
@@ -1492,9 +1548,16 @@ def _run_commands(label, sandbox, cmds, tracker, key, parse_line, env=None,
                     return False, time.time() - t0
             # Parent's handle is closed; the child holds its own duplicate.
             # Poll the file for progress and the process for exit.
-            rc, killed, kill_why = _poll_process(
-                label, key, cmd_idx, proc, log_path, parse_line,
-                tracker=tracker, abs_timeout_s=abs_timeout_s)
+            try:
+                rc, killed, kill_why = _poll_process(
+                    label, key, cmd_idx, proc, log_path, parse_line,
+                    tracker=tracker, abs_timeout_s=abs_timeout_s)
+            except BaseException:
+                # Ctrl+C / SystemExit in the parent must not orphan
+                # the job tree (it would keep writing into the
+                # sandbox/results behind a dead runner).
+                _kill_proc_tree(proc)
+                raise
             if killed or rc != 0:
                 if tracker:
                     tracker.finish(key, False)
@@ -1846,6 +1909,11 @@ def generate_proposed_summary(bigloop, full_output_dir, summary_path,
 
     tot_min, n_tt = sum_travel_minutes(f_ac)
     n_int_c, n_ee_c, n_wu_c = count_completed_bands(f_ac)
+    # Reporting counts (fixB certain): launched internal = UOinfor
+    # internal set (the satisfaction denominator), completed internal
+    # from the actual file, missing = launched with no actual row.
+    _launched = len(uo)
+    _missing = sum(1 for a in uo if a not in actual)
     veh_hrs = tot_min / 60.0
     per_agent = tot_min / n_tt if n_tt else float("nan")
 
@@ -1856,6 +1924,9 @@ def generate_proposed_summary(bigloop, full_output_dir, summary_path,
         f.write("Proposed system (Test 1) -- v9 pipeline\n")
         f.write("bigloop: %d\n" % bigloop)
         f.write("agents (internal): %d\n" % n_common)
+        f.write("counts: launched_internal=%d completed_internal=%d "
+                "missing_internal=%d\n"
+                % (_launched, n_int_c, _missing))
         f.write("background completed: %d warmup + %d EE (frozen; excluded "
                 "from satisfaction/vehicle-hours)\n" % (n_wu_c, n_ee_c))
         f.write("\n")
@@ -2116,6 +2187,25 @@ def append_summary_row(results_root, seed, test, level, method, mpr,
     path = os.path.join(results_root, "summary.csv")
     exists = os.path.isfile(path)
     os.makedirs(results_root, exist_ok=True)
+    if exists:
+        # One row per (seed, test, level, method, mpr): auto-clear /
+        # scoped-clear prune a rerun's rows before it starts, so a
+        # duplicate here means a double collect (e.g. recover_reaction
+        # run twice) -- refuse rather than double-count the job in
+        # every aggregate.
+        _want = (str(seed), str(test), str(level), str(method),
+                 "" if mpr is None else str(mpr))
+        with open(path, newline="", encoding="utf-8") as f:
+            for _row in csv.DictReader(f):
+                _have = tuple((_row.get(k) or "").strip() for k in
+                              ("seed", "test", "level", "method", "mpr"))
+                if _have == _want:
+                    raise RuntimeError(
+                        "summary.csv already has a row for seed=%s "
+                        "test=%s level=%s method=%s mpr=%s (%s); refusing "
+                        "to append a duplicate -- prune the old row "
+                        "first if this collect is a deliberate redo"
+                        % (_want + (path,)))
     row = {"seed": seed, "test": test, "level": level,
            "method": method,
            "mpr": "" if mpr is None else str(mpr)}
@@ -2207,6 +2297,74 @@ def _collect_engine_log(sandbox, out_dir):
         shutil.copy2(src, os.path.join(out_dir, "engine_calls.log"))
 
 
+def _csv_has_data_row(path):
+    """True when a CSV holds a non-blank line after its header.
+    Streamed; stops at the first data line (agent CSVs are GBs)."""
+    try:
+        with open(path, "rb") as f:
+            if not f.readline().strip():
+                return False
+            for line in f:
+                if line.strip().strip(b","):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+# Files a healthy bigloop actually writes (msa.py / msa_ue.py
+# copyfile destinations). predict_agent / predict_LinkTDMOE /
+# actual_LinkTDMOE are never written, so they are not required.
+_BIGLOOP_REQUIRED = (("UOinfor", "agent"), ("UOinfor", "LinkMOE"),
+                     ("UOinfor", "LinkTDMOE"), ("predict", "LinkMOE"),
+                     ("actual", "agent"), ("actual", "LinkMOE"))
+
+
+def _validate_bigloop_files(job_key, data, n):
+    """Raise RuntimeError unless bigloop n's required result CSVs
+    exist with data rows. Returns warnings for optional files that
+    exist but are header-only (present-but-empty is a partial)."""
+    missing = []
+    for tag, kind in _BIGLOOP_REQUIRED:
+        fn = "%d%s_%s.csv" % (n, tag, kind)
+        if not _csv_has_data_row(os.path.join(data, fn)):
+            missing.append(fn)
+    if missing:
+        raise RuntimeError(
+            "%s: bigloop %d result file(s) missing/header-only in %s: "
+            "%s -- the bigloop did not complete; refusing to collect "
+            "it as a result" % (job_key, n, data, ", ".join(missing)))
+    warnings = []
+    for tag in T1_TAGS:
+        for kind in T1_KINDS:
+            if (tag, kind) in _BIGLOOP_REQUIRED:
+                continue
+            fn = "%d%s_%s.csv" % (n, tag, kind)
+            path = os.path.join(data, fn)
+            if os.path.isfile(path) and not _csv_has_data_row(path):
+                warnings.append("%s present but header-only" % fn)
+    return warnings
+
+
+def _note_collect_status(job, metrics, warnings=()):
+    """Record collect outcome on the job dict: "ok" only when the
+    summary metrics are complete and no validation warnings fired.
+    _collect_now propagates a partial to the job outcome and keeps
+    the sandbox; the summary row itself already carries the status."""
+    status = metrics.get("status") or "ok"
+    if warnings and status == "ok":
+        status = "partial"
+        metrics["status"] = "partial"
+    if job.get("collect_status") != "partial":
+        job["collect_status"] = status
+    job.setdefault("collect_warnings", []).extend(warnings)
+    if status != "ok":
+        log("%s: collected with status=%s%s"
+            % (job["key"], status,
+               (" (" + "; ".join(warnings) + ")") if warnings else ""))
+    return status
+
+
 def collect_proposed(job, sandbox, results_root, seed):
     """Copy one Proposed job's bigloop result CSVs, write its summary
     file, and append its summary.csv row. Returns the bigloop number."""
@@ -2215,21 +2373,31 @@ def collect_proposed(job, sandbox, results_root, seed):
     os.makedirs(full, exist_ok=True)
     data = os.path.join(sandbox, "DTALite_Files")
 
+    # The Proposed system job always runs --bigloops 10; collecting
+    # whatever the last bigloop present happens to be would silently
+    # report a lower-MPR sweep point as the 100% system.
+    expected = job.get("expected_bigloop", 10)
     n = find_last_bigloop(data)
     if n is None:
         raise RuntimeError(
             "%s: no completed bigloop files found in %s"
             % (job["key"], data))
+    if n != expected:
+        raise RuntimeError(
+            "%s: expected bigloop %d results but last completed "
+            "bigloop in %s is %d; refusing to collect bigloop %d as "
+            "the Proposed system" % (job["key"], expected, data, n, n))
+    warnings = _validate_bigloop_files(job["key"], data, n)
     copied = []
     for tag in T1_TAGS:
         for kind in T1_KINDS:
             fn = "%d%s_%s.csv" % (n, tag, kind)
             src = os.path.join(data, fn)
-            if os.path.isfile(src):
+            if _csv_has_data_row(src):
                 shutil.copy2(src, os.path.join(full, fn))
                 copied.append(fn)
-            else:
-                log("%s: warning: expected file missing: %s"
+            elif os.path.isfile(src):
+                log("%s: warning: %s header-only, not copied"
                     % (job["key"], fn))
     log("%s: collected %d bigloop-%d CSVs -> %s"
         % (job["key"], len(copied), n, full))
@@ -2246,6 +2414,7 @@ def collect_proposed(job, sandbox, results_root, seed):
         uo_path=os.path.join(full, "%dUOinfor_agent.csv" % n),
         predict_linkmoe_path=os.path.join(
             full, "%dpredict_LinkMOE.csv" % n))
+    _note_collect_status(job, metrics, warnings)
     append_summary_row(results_root, seed, job["test"], job["level"],
                        "proposed", None, metrics)
     return n
@@ -2259,6 +2428,40 @@ def collect_scenario(job, sandbox, results_root, seed):
     data = os.path.join(sandbox, "DTALite_Files")
 
     os.makedirs(out, exist_ok=True)
+    # Required outputs must exist with data rows, and be fresh
+    # (written by this job, not stale sandbox copies). Missing or
+    # header-only outputs are a failed job, never a blank-metrics
+    # success. Validated BEFORE copying anything into the results
+    # dir, so a failed collect leaves no half-populated method dir
+    # that a later aggregate could mistake for results.
+    started = job.get("started_at")
+    for req in ("output_agent.csv", "output_LinkMOE.csv",
+                "output_LinkTDMOE.csv"):
+        req_path = os.path.join(data, req)
+        if not _csv_has_data_row(req_path):
+            raise RuntimeError(
+                "%s: required output missing/header-only: %s"
+                % (job["key"], req_path))
+        if started and os.path.getmtime(req_path) < started - 2:
+            raise RuntimeError(
+                "%s: required output is stale (predates job start): %s"
+                % (job["key"], req_path))
+    _routes = [p for p in sorted(glob.glob(
+        os.path.join(staging, "*_routes.csv"))) if _csv_has_data_row(p)]
+    if not _routes:
+        raise RuntimeError(
+            "%s: no guidance *_routes.csv with data rows in %s"
+            % (job["key"], staging))
+    if not _csv_has_data_row(os.path.join(staging,
+                                          "predicted_LinkMOE.csv")):
+        raise RuntimeError(
+            "%s: predicted_LinkMOE.csv missing/header-only in %s"
+            % (job["key"], staging))
+    warnings = []
+    if job.get("expect_reaction", True) and not os.path.isfile(
+            os.path.join(staging, "reaction_summary.txt")):
+        warnings.append("reaction_summary.txt missing; satisfaction "
+                        "not reported")
     copied = []
     # predicted_LinkMOE.csv is written into staging by scenarios_realtime.py
     # and scenarios_ue.py; it feeds Test 4 and the per-level accuracy.
@@ -2268,25 +2471,14 @@ def collect_scenario(job, sandbox, results_root, seed):
             shutil.copy2(src, dst)
             copied.append(os.path.basename(src))
 
-    # Required outputs must exist, be non-empty, and be fresh (written
-    # by this job, not stale sandbox copies). Missing outputs are a
-    # failed job, never a blank-metrics success.
-    started = job.get("started_at")
-    for req in ("output_agent.csv", "output_LinkMOE.csv"):
-        req_path = os.path.join(data, req)
-        if not os.path.isfile(req_path) or os.path.getsize(req_path) == 0:
-            raise RuntimeError(
-                "%s: required output missing/empty: %s"
-                % (job["key"], req_path))
-        if started and os.path.getmtime(req_path) < started - 2:
-            raise RuntimeError(
-                "%s: required output is stale (predates job start): %s"
-                % (job["key"], req_path))
-
     full = os.path.join(out, "full_results")
     os.makedirs(full, exist_ok=True)
     n_csv = 0
     for src in sorted(glob.glob(os.path.join(data, "output_*.csv"))):
+        if not _csv_has_data_row(src):
+            warnings.append("%s header-only, not collected"
+                            % os.path.basename(src))
+            continue
         shutil.copy2(src, os.path.join(full, os.path.basename(src)))
         n_csv += 1
     _collect_engine_log(sandbox, out)
@@ -2300,6 +2492,7 @@ def collect_scenario(job, sandbox, results_root, seed):
         os.path.join(full, "output_LinkMOE.csv"),
         predict_linkmoe_path=os.path.join(out, "predicted_LinkMOE.csv"),
         sat_veh=sat_veh)
+    _note_collect_status(job, metrics, warnings)
     append_summary_row(results_root, seed, job["test"], job["level"],
                        job["method"], None, metrics)
 
@@ -2322,11 +2515,10 @@ def collect_sweep(job, sub, sandbox, results_root, seed):
     data = os.path.join(sandbox, "DTALite_Files")
     collected = []
     for n, mpr in job["bigloops"]:
-        f_act = os.path.join(data, "%dactual_agent.csv" % n)
-        f_uo = os.path.join(data, "%dUOinfor_agent.csv" % n)
-        if not (os.path.isfile(f_act) and os.path.isfile(f_uo)):
-            log("%s: warning: bigloop %d missing actual/UOinfor agent "
-                "files -- skipped" % (job["key"], n))
+        try:
+            warnings = _validate_bigloop_files(job["key"], data, n)
+        except RuntimeError as exc:
+            log("%s: warning: %s -- skipped" % (job["key"], exc))
             continue
         out = os.path.join(job["out_dir"], "bigloop_%d" % n)
         os.makedirs(out, exist_ok=True)
@@ -2335,11 +2527,11 @@ def collect_sweep(job, sub, sandbox, results_root, seed):
             for kind in T1_KINDS:
                 fn = "%d%s_%s.csv" % (n, tag, kind)
                 src = os.path.join(data, fn)
-                if os.path.isfile(src):
+                if _csv_has_data_row(src):
                     shutil.copy2(src, os.path.join(out, fn))
                     copied += 1
-                else:
-                    log("%s: warning: expected file missing: %s"
+                elif os.path.isfile(src):
+                    log("%s: warning: %s header-only, not copied"
                         % (job["key"], fn))
         log("%s: bigloop %d (mpr %d%%) -> %s (%d files)"
             % (job["key"], n, mpr, out, copied))
@@ -2349,6 +2541,7 @@ def collect_sweep(job, sub, sandbox, results_root, seed):
             uo_path=os.path.join(out, "%dUOinfor_agent.csv" % n),
             predict_linkmoe_path=os.path.join(
                 out, "%dpredict_LinkMOE.csv" % n))
+        _note_collect_status(job, metrics, warnings)
         append_summary_row(results_root, seed, job["test"], job["level"],
                            method, mpr, metrics)
         collected.append(n)
@@ -3249,6 +3442,64 @@ def scoped_clear_results(results_root, jobs, seed):
         os.makedirs(out_abs, exist_ok=True)
 
 # ----------------------------------------------------------------------
+# Results-dir lockfile
+# ----------------------------------------------------------------------
+# Two wholerunners pointed at the same --results-dir would auto-clear
+# each other's results and interleave summary.csv appends. The lock
+# is an O_EXCL file in the results root holding pid/host/start; it is
+# released at process exit (atexit, so sys.exit paths release too).
+# A crashed/killed run leaves it behind on purpose: the next run
+# fails naming the holder instead of guessing whether that pid is
+# really dead (it may be another machine sharing the folder).
+_RESULTS_LOCK_NAME = ".wholerunner.lock"
+_held_results_locks = []
+
+
+def acquire_results_lock(results_root):
+    """Take the exclusive results-dir lock or raise RuntimeError
+    naming the current holder. Returns the lock path."""
+    os.makedirs(results_root, exist_ok=True)
+    lock_path = os.path.join(results_root, _RESULTS_LOCK_NAME)
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            with open(lock_path, encoding="utf-8",
+                      errors="replace") as f:
+                holder = f.read().strip() or "(empty lock file)"
+        except OSError:
+            holder = "(unreadable lock file)"
+        raise RuntimeError(
+            "results dir %s is locked by another wholerunner run "
+            "(%s). If no run is active there, delete %s and retry."
+            % (results_root, holder, lock_path))
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("pid=%d host=%s started=%s results=%s\n"
+                % (os.getpid(), socket.gethostname(),
+                   time.strftime("%Y-%m-%d %H:%M:%S"),
+                   os.path.abspath(results_root)))
+    _held_results_locks.append(lock_path)
+    atexit.register(release_results_lock, lock_path)
+    return lock_path
+
+
+def release_results_lock(lock_path):
+    """Remove a lock this process holds (idempotent). Only removes
+    the file when it still names this pid, so a lock someone else
+    recreated after deleting ours is never stolen."""
+    if lock_path not in _held_results_locks:
+        return
+    _held_results_locks.remove(lock_path)
+    try:
+        with open(lock_path, encoding="utf-8", errors="replace") as f:
+            holder = f.read()
+        if ("pid=%d " % os.getpid()) in holder:
+            os.remove(lock_path)
+    except OSError:
+        pass
+
+
+# ----------------------------------------------------------------------
 # Multiseed driver
 # ----------------------------------------------------------------------
 def _seed_argv(base_argv, seed, results_dir):
@@ -3381,7 +3632,8 @@ def run_multiseed(args, argv):
 # Job construction
 # ----------------------------------------------------------------------
 def _job(key, label, kind, test, level, method, scripts, out_dir,
-         collect, commands, bigloops=None, sub=None, depends_on=None):
+         collect, commands, bigloops=None, sub=None, depends_on=None,
+         expect_reaction=True):
     """One job dict. `commands` is a callable (sandbox, args) -> cmds.
     `bigloops` (sweeps only) is a list of (bigloop, mpr) pairs.
     `depends_on` is the key of the UE job whose ue_routes.csv this job
@@ -3394,6 +3646,7 @@ def _job(key, label, kind, test, level, method, scripts, out_dir,
             "collect": collect, "commands": commands,
             "bigloops": bigloops or [], "sub": sub,
             "depends_on": depends_on,
+            "expect_reaction": expect_reaction,
             "sandbox_name": key.replace("-", "_")}
 
 
@@ -3431,7 +3684,9 @@ def build_jobs(args, tests, levels, mpr_points, results_root):
                 lambda sb, a, m=method: scenario_commands(
                     m, sb, a.seed, a.network, a.gap_threshold, a.engine,
                     include_reaction=(
-                        getattr(a, "mode", "test") != "calibration")))
+                        getattr(a, "mode", "test") != "calibration")),
+                expect_reaction=(
+                    getattr(args, "mode", "test") != "calibration"))
         # UE guidance.
         jobs[prefix + "-ue"] = _job(
             prefix + "-ue", "T%d L%d UE" % (test, level), "ue", test,
@@ -3442,7 +3697,9 @@ def build_jobs(args, tests, levels, mpr_points, results_root):
             lambda sb, a: scenario_commands(
                 "ue", sb, a.seed, a.network, a.gap_threshold, a.engine,
                 include_reaction=(
-                    getattr(a, "mode", "test") != "calibration")))
+                    getattr(a, "mode", "test") != "calibration")),
+            expect_reaction=(
+                getattr(args, "mode", "test") != "calibration"))
 
     if 1 in tests:
         add_system_jobs(1, BASELINE_LEVEL, t1)
@@ -3882,6 +4139,16 @@ def main(argv=None):
         tests = [1]
     only_jobs = None
     if getattr(args, "only_jobs", None):
+        if not seed_given:
+            # Without an explicit --seed this would fall into
+            # multiseed mode and run the selected jobs for every
+            # default seed into per-seed dirs -- never what an
+            # --only-jobs recovery into one results folder means.
+            print("ERROR: --only-jobs requires an explicit --seed "
+                  "(the seed whose results folder it completes); "
+                  "refusing to run it for the default seed list",
+                  file=sys.stderr)
+            sys.exit(2)
         if args.mode == "calibration":
             print("ERROR: --only-jobs cannot combine with --mode "
                   "calibration (which already runs only t1-ue)",
@@ -3926,6 +4193,15 @@ def main(argv=None):
     temp_root = os.path.abspath(os.path.join(os.getcwd(), "temp", "run_%d" % os.getpid()))
     if not os.path.isdir(data_dir):
         print("ERROR: data dir not found: %s" % data_dir, file=sys.stderr)
+        sys.exit(2)
+    # Lock the results dir before anything clears or writes into it.
+    # Multiseed: this locks the base dir for the whole sweep; each
+    # per-seed subprocess locks its own <base>_seed<S> dir the same
+    # way when it reaches here.
+    try:
+        acquire_results_lock(results_root)
+    except RuntimeError as e:
+        print("ERROR: %s" % e, file=sys.stderr)
         sys.exit(2)
 
     choice_dir = (os.path.abspath(args.choice_sets_dir)
@@ -4313,6 +4589,15 @@ def main(argv=None):
             except Exception as e:
                 print("ERROR: result collection failed for %s: %s"
                       % (key, e), file=sys.stderr)
+                return False
+            if job.get("collect_status") == "partial":
+                # Partial metrics are not a success: propagate to the
+                # job outcome (test fails, exit code nonzero, sweep
+                # dependents blocked) and keep the sandbox, exactly
+                # as for a failed job. The summary row is already
+                # appended with status=partial for the record.
+                print("%s collected PARTIAL -- sandbox kept: %s"
+                      % (key, sandbox), file=sys.stderr)
                 return False
             if not args.keep_temp:
                 try:

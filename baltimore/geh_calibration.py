@@ -78,6 +78,7 @@ Stdlib only. Input files are read, never modified.
 
 import argparse
 import csv
+import json
 import math
 import os
 import sys
@@ -549,6 +550,7 @@ def run_geh(args):
     # or to total_link_volume when there is no hourly data at all.
     hour = args.hour
     eff_hour = hour + 1
+    fallback_used = ''
     if args.sim_col:
         print("Simulated volume column override: %s" % args.sim_col)
         # A vol_hN override still gets a following-hour comparison
@@ -566,15 +568,38 @@ def run_geh(args):
             print("Hour-ending bins: observed %d:00 compares against "
                   "vol_h%d." % (hour, eff_hour))
         else:
+            # Fail closed (fixB certain): scoring the dominant column
+            # against the observed hour is how warmup volume got
+            # scored as peak volume. Only an explicit opt-in (or an
+            # explicit --sim-col) may do that.
+            if not getattr(args, "allow_hour_fallback", False):
+                raise ValueError(
+                    "vol_h%d (hour-ending bin for observed %d:00) is "
+                    "empty in %s; refusing to fall back to the dominant "
+                    "column vol_h%d. Pass --sim-col vol_h%d if the bins "
+                    "really are simulation-relative, or "
+                    "--allow-hour-fallback to accept the dominant-column "
+                    "comparison knowingly."
+                    % (eff_hour, hour, args.linkmoe, peak_h, peak_h))
             print("NOTE: vol_h%d is empty, so the headline GEH uses "
                   "vol_h%d (the dominant populated column) instead; "
                   "the hourly bins may be simulation-relative rather "
                   "than clock hours. Use --sim-col to override."
                   % (eff_hour, peak_h))
             eff_hour = peak_h
+            fallback_used = "dominant_hour"
         has_hourly = hour_totals.get(eff_hour, 0.0) > 0.0
     else:
+        if not getattr(args, "allow_total_fallback", False):
+            raise ValueError(
+                "no vol_h hourly columns with data in %s; refusing to "
+                "score total_link_volume against the observed %d:00 "
+                "hour. Pass --allow-total-fallback to accept the "
+                "whole-window total comparison knowingly, or "
+                "--sim-col to name the simulated column."
+                % (args.linkmoe, hour))
         has_hourly = False
+        fallback_used = "total_volume"
     # The secondary comparison is the following clock hour. Under
     # hour-ending bins that is one vol_h column past the headline;
     # in the dominant-column fallback it is likewise the next column,
@@ -672,6 +697,12 @@ def run_geh(args):
             "ramp": st["ramp"],
             "snap_link_type": snap_type,
             "snap_fallback": snap_fallback,
+            "sim_column": (args.sim_col if args.sim_col
+                           else "vol_h%d" % eff_hour if has_hourly
+                           else "total_link_volume"),
+            "sim_hour": eff_hour if has_hourly else "",
+            "obs_hour": hour,
+            "fallback_used": fallback_used,
             "ee_vehicles": ee_veh,
             "ee_station": (1 if ee_veh is not None
                            and ee_veh > args.ee_threshold else 0),
@@ -684,6 +715,7 @@ def run_geh(args):
               "geh17", "geh17_total", "geh_other",
               "snap_mi", "link_from", "link_to", "n_dirs", "one_way", "atr",
               "ramp", "snap_link_type", "snap_fallback",
+              "sim_column", "sim_hour", "obs_hour", "fallback_used",
               "ee_vehicles", "ee_station"]
     with open(stations_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
@@ -707,6 +739,11 @@ def run_geh(args):
         sim_desc = "total_link_volume (no vol_h columns in file)"
     lines.append("Observed hour: %d:00 (AADT x ATR share); simulated: %s"
                  % (hour, sim_desc))
+    lines.append("Metadata: linkmoe=%s obs_hour=%d sim_column=%s "
+                 "fallback_used=%s snap_fallback_stations=%d"
+                 % (args.linkmoe, hour, sim_desc,
+                    fallback_used or "none",
+                    sum(1 for r in out_rows if r["snap_fallback"])))
     lines.append("Stations matched: %d of %d (unmatched/snap > %.2f mi: %d)"
                  % (len(out_rows), len(stations), args.max_snap_mi,
                     len(unmatched)))
@@ -774,10 +811,28 @@ def run_geh(args):
     summary = "\n".join(lines) + "\n"
     with open(args.out + "_summary.txt", "w", encoding="utf-8") as f:
         f.write(summary)
+    metadata = {
+        "linkmoe": args.linkmoe, "obs_hour": hour,
+        "sim_column": sim_desc, "eff_hour": eff_hour,
+        "has_hourly": bool(has_hourly),
+        "fallback_used": fallback_used or None,
+        "allow_hour_fallback": bool(getattr(args, "allow_hour_fallback", False)),
+        "allow_total_fallback": bool(getattr(args, "allow_total_fallback", False)),
+        "sim_col_override": args.sim_col,
+        "stations_matched": len(out_rows),
+        "stations_total": len(stations),
+        "snap_fallback_stations": sum(
+            1 for r in out_rows if r["snap_fallback"]),
+        "hour_totals": {str(h): t for h, t in sorted(hour_totals.items())},
+    }
+    with open(args.out + "_metadata.json", "w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=2, sort_keys=True)
+        f.write("\n")
     print("")
     print(summary)
-    print("Wrote %s (%d stations) and %s"
-          % (stations_path, len(out_rows), args.out + "_summary.txt"))
+    print("Wrote %s (%d stations), %s and %s"
+          % (stations_path, len(out_rows), args.out + "_summary.txt",
+             args.out + "_metadata.json"))
 
 
 def run_diff(args):
@@ -877,6 +932,14 @@ def main(argv=None):
     parser.add_argument("--ee-threshold", type=float, default=25,
                         help="two-way EE vehicles above which a station "
                              "counts as an EE station (default 25)")
+    parser.add_argument("--allow-hour-fallback", action="store_true",
+                        help="allow scoring the dominant vol_h column "
+                             "when the hour-ending column is empty "
+                             "(default: fail closed)")
+    parser.add_argument("--allow-total-fallback", action="store_true",
+                        help="allow scoring total_link_volume when no "
+                             "hourly columns carry data (default: "
+                             "fail closed)")
     parser.add_argument("--out", default="geh",
                         help="output filename prefix")
     args = parser.parse_args(argv)

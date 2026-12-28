@@ -95,13 +95,27 @@ except ImportError:
             """
             for _name in ("output_agent.csv", "output_LinkTDMOE.csv"):
                 _path = os.path.join("DTALite_Files", _name)
-                if (not os.path.exists(_path)) or os.path.getsize(_path) == 0:
+                _has_row = False
+                if os.path.exists(_path) and os.path.getsize(_path) > 0:
+                    with open(_path, "rb") as _fh:
+                        if _fh.readline().strip():
+                            for _line in _fh:
+                                if _line.strip().strip(b","):
+                                    _has_row = True
+                                    break
+                if not _has_row:
                     raise RuntimeError(
-                        "DTALite wrote an empty %s after %s. The exe exits 0 even "
-                        "when it stops mid-assignment, so this means the run stopped "
-                        "early -- see %s for the exe's own stop message."
+                        "DTALite wrote an empty/header-only %s after %s. The "
+                        "exe exits 0 even when it stops mid-assignment, so "
+                        "this means the run stopped early -- see %s for the "
+                        "exe's own stop message."
                         % (_name, label, log_path)
                     )
+                if since is not None and \
+                        os.path.getmtime(_path) < since - 2:
+                    raise RuntimeError(
+                        "DTALite left a stale %s after %s (mtime predates "
+                        "the call) -- see %s." % (_name, label, log_path))
 
 
 
@@ -110,8 +124,12 @@ except ImportError:
         for _p in _glob.glob(os.path.join(data_dir, "output_*.csv")):
             try:
                 os.remove(_p)
-            except OSError:
-                pass
+            except FileNotFoundError:
+                continue
+            except OSError as _exc:
+                raise OSError(
+                    "could not delete stale DTALite output %s: %s; "
+                    "refusing to run" % (_p, _exc))
     def run_dtalite_call(cmd, cwd=None, timeout=None, stdout=None,
                          stderr=None, phase="dtalite", iteration=None):
         # Fallback without progress.py: direct child only. On timeout
@@ -749,6 +767,24 @@ def msa_ue(bigloop, p, p_fix, p_realtime, ue_routes_path, seed=1,
         _wdf = pd.read_csv('DTALite_Files/agent_weights.csv')
         _pref_by_agent = dict(zip(_wdf['agent_id'].astype(str),
                                   _wdf['pref'].astype(int)))
+        # Pref coverage (fixB certain): background agents may have no
+        # pref (placeholder 1, never tournamented), but an internal
+        # agent silently defaulting to pref 1 prices it with the
+        # wrong person's preferences.
+        _missing_pref = [int(_aid) for _aid in temp_agent_data['agent_id']
+                         if int(_aid) < BACKGROUND_ID_MIN
+                         and str(_aid) not in _pref_by_agent]
+        if _missing_pref:
+            raise ValueError(
+                "%d internal agent(s) missing from agent_weights.csv, "
+                "e.g. %s" % (len(_missing_pref), _missing_pref[:5]))
+        _bad_pref = [(int(_aid), _pref_by_agent[str(_aid)])
+                     for _aid in temp_agent_data['agent_id']
+                     if int(_aid) < BACKGROUND_ID_MIN
+                     and _pref_by_agent.get(str(_aid), 1) < 1]
+        if _bad_pref:
+            raise ValueError(
+                "internal agent(s) with pref < 1, e.g. %s" % (_bad_pref[:5],))
         user = np.array([
             [int(_aid), _pref_by_agent.get(str(_aid), 1)]
             for _aid in temp_agent_data['agent_id']
@@ -1183,6 +1219,26 @@ def msa_ue(bigloop, p, p_fix, p_realtime, ue_routes_path, seed=1,
 
 
 
+        # Fix/realtime paths first (fixB comprehensive, mirroring
+        # msa.py): the iteration writer used to write only member UE
+        # routes, so fixed and real-time agents simulated on their
+        # initial/template path every iteration and the iteration
+        # TD times never reflected their assignment.
+        for j in list(realtime_user) + list(fix_user):
+            jj = int(j)
+            od_index = int(choice[jj])
+            route_index = int(final_rposition[jj])
+            if not (0 <= od_index < n_od and 0 <= route_index < n_routes):
+                continue
+            selected_path, _nodes = normalize_choiceset_slot(
+                od_index, route_index)
+            if selected_path is None:
+                continue
+            inputagent[jj][11] = selected_path
+            if len(_nodes) >= 2:
+                inputagent[jj][4] = _nodes[0]
+                inputagent[jj][5] = _nodes[-1]
+
         # member holds internal rows only (see the dividerand
         # call above), so background agents never receive UE
         # routes here.
@@ -1254,6 +1310,7 @@ def msa_ue(bigloop, p, p_fix, p_realtime, ue_routes_path, seed=1,
 
 
 
+        _dt_t0 = time.time()
         clear_stale_outputs("DTALite_Files")
         if _engine == "pysim":
             _engine_mod.run_pysim(
@@ -1273,7 +1330,7 @@ def msa_ue(bigloop, p, p_fix, p_realtime, ue_routes_path, seed=1,
         # per-call log is written here (stdout goes to DEVNULL via
         # dtalite_kwargs), so the helper only uses it in its message.
         check_dtalite_outputs("bigloop %d itr %d" % (bigloop, itr),
-                              "DTALite_Files/debug.log")
+                              "DTALite_Files/debug.log", since=_dt_t0)
 
         sanitize_dtalite_outputs()
         resource_profiler.snapshot("msa_ue_iteration" , iteration=itr, duration_s=time.time() - _iter_t0, bigloop=bigloop)
@@ -1490,6 +1547,7 @@ def msa_ue(bigloop, p, p_fix, p_realtime, ue_routes_path, seed=1,
 
 
 
+    _dt_t0 = time.time()
     clear_stale_outputs("DTALite_Files")
     if _engine == "pysim":
         _engine_mod.run_pysim(
@@ -1509,7 +1567,7 @@ def msa_ue(bigloop, p, p_fix, p_realtime, ue_routes_path, seed=1,
     # pandas read die with a context-free EmptyDataError. No
     # per-call log is written here (stdout goes to DEVNULL via
     # dtalite_kwargs), so point at DTALite's own debug.log.
-    check_dtalite_outputs("bigloop %d predict" % bigloop, "DTALite_Files/debug.log")
+    check_dtalite_outputs("bigloop %d predict" % bigloop, "DTALite_Files/debug.log", since=_dt_t0)
 
     sanitize_dtalite_outputs()
 
@@ -1629,6 +1687,7 @@ def msa_ue(bigloop, p, p_fix, p_realtime, ue_routes_path, seed=1,
 
 
 
+    _dt_t0 = time.time()
     clear_stale_outputs("DTALite_Files")
     if _engine == "pysim":
         _engine_mod.run_pysim(
@@ -1646,7 +1705,7 @@ def msa_ue(bigloop, p, p_fix, p_realtime, ue_routes_path, seed=1,
 
     # Same debug.log pointer as the predict check above.
     check_dtalite_outputs("bigloop %d actual" % bigloop,
-                          "DTALite_Files/debug.log")
+                          "DTALite_Files/debug.log", since=_dt_t0)
 
     sanitize_dtalite_outputs()
 

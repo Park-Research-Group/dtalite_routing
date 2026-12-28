@@ -137,6 +137,12 @@ EE_WINDOW_WIDENED = (900.0, 1080.0)  # EE preload + warmup + peak (v3).
 
 SHARE_TOL = 1e-6
 
+# Dropped-demand fail threshold (fixB certain): above this share of a
+# group's demand mass lacking a choice set, generation refuses rather
+# than silently renormalizing the survivors up. 0.1% matches the old
+# warning threshold; observed Baltimore drops are ~0.001%.
+DROPPED_SHARE_FAIL = 0.001
+
 # Still-en-route warmup filter (opt-in, default off). When enabled,
 # the full warmup group is generated first -- same RNG calls, so the
 # kept agents are an exact subset of the unfiltered run at the same
@@ -240,6 +246,8 @@ def read_od_distribution(path):
             share = _parse_float(row.get("share"))
             if oz is None or dz is None or share is None:
                 raise ValueError("bad row in %s: %r" % (path, row))
+            if not math.isfinite(share):
+                raise ValueError("non-finite share in %s: %r" % (path, row))
             if share < 0:
                 raise ValueError("negative share in %s: %r" % (path, row))
             # Merge duplicate (oz, dz) rows by summing shares: sampling
@@ -278,6 +286,8 @@ def read_ee_distribution(path):
             share = _parse_float(row.get("share"))
             if None in (oz, dz, fn, tn) or share is None:
                 raise ValueError("bad row in %s: %r" % (path, row))
+            if not math.isfinite(share):
+                raise ValueError("non-finite share in %s: %r" % (path, row))
             if share < 0:
                 raise ValueError("negative share in %s: %r" % (path, row))
             rows.append((oz, dz, fn, tn, share))
@@ -311,6 +321,8 @@ def read_departure_profile(path, expected_range=None):
             share = _parse_float(row.get("share"))
             if minute is None or share is None:
                 raise ValueError("bad row in %s: %r" % (path, row))
+            if not math.isfinite(share):
+                raise ValueError("non-finite share in %s: %r" % (path, row))
             if share < 0:
                 raise ValueError("negative share in %s: %r" % (path, row))
             rows.append((minute, share))
@@ -421,7 +433,7 @@ def _filter_to_choice_set(dist, choice, label):
             "(nothing to generate from); check that the distribution "
             "ODs exist in choice_sets.pkl" % (label, len(dist)))
     total = sum(r[-1] for r in kept)
-    if total <= 0:
+    if not math.isfinite(total) or total <= 0:
         raise ValueError("%s distribution: surviving shares sum to %g"
                          % (label, total))
     renorm = [(r[:-1] + (r[-1] / total,)) for r in kept]
@@ -433,10 +445,17 @@ def _filter_to_choice_set(dist, choice, label):
             "(%d kept, %.4f%% of demand dropped and redistributed, "
             "shares renormalized)"
             % (label, dropped, len(kept), 100.0 * dropped_share))
-        if dropped_share > 0.001:
-            log("WARNING: %s dropped demand share %.4f%% exceeds "
-                "0.1%%; surviving OD pairs absorb this demand"
-                % (label, 100.0 * dropped_share))
+        if not math.isfinite(dropped_share):
+            raise ValueError(
+                "%s dropped demand share is non-finite (%r); a share "
+                "in the distribution is NaN/inf" % (label, dropped_share))
+        if dropped_share > DROPPED_SHARE_FAIL:
+            raise ValueError(
+                "%s dropped demand share %.4f%% exceeds the %.4f%% "
+                "fail threshold; refusing to renormalize the surviving "
+                "OD pairs up over missing choice sets"
+                % (label, 100.0 * dropped_share,
+                   100.0 * DROPPED_SHARE_FAIL))
     return renorm, dropped, dropped_share
 
 
@@ -604,6 +623,20 @@ def _generate_group(rng, units, shares, n, choice, dep_minutes, dep_shares,
     """
     if n == 0:
         return ([], [], []) if return_paths else ([], [])
+    # ID-band assert (fixB certain): ids are id_base+1..id_base+n and
+    # must stay inside one Halbert band (internal <60M, EE 60-70M,
+    # warmup >=70M), or downstream band classification misfiles them.
+    _band_hi = (EE_ID_BASE if id_base < EE_ID_BASE
+                else WARMUP_ID_BASE if id_base < WARMUP_ID_BASE
+                else None)
+    if _band_hi is not None and id_base + n >= _band_hi:
+        raise ValueError(
+            "id_base %d with n=%d crosses the %d ID-band boundary"
+            % (id_base, n, _band_hi))
+    if id_base not in (0, EE_ID_BASE, WARMUP_ID_BASE):
+        raise ValueError("id_base %r is not a Halbert band base" % (id_base,))
+    if not all(math.isfinite(sh) and sh >= 0 for sh in shares):
+        raise ValueError("sampling shares contain NaN/inf/negative values")
     sampled_units = rng.choices(units, weights=shares, k=n)
     if dep_minutes is not None:
         sampled_minutes = rng.choices(dep_minutes, weights=dep_shares, k=n)
@@ -640,6 +673,13 @@ def _generate_group(rng, units, shares, n, choice, dep_minutes, dep_shares,
         else:
             from_node, to_node = int(path[0]), int(path[-1])
         agent_id = id_base + i + 1
+        if from_node < 1 or to_node < 1:
+            raise ValueError(
+                "agent %d path endpoints (%r, %r) are not >= 1"
+                % (agent_id, from_node, to_node))
+        if not 1 <= pref <= WEIGHT_POOL_SIZE:
+            raise ValueError("agent %d pref %r outside 1..%d"
+                             % (agent_id, pref, WEIGHT_POOL_SIZE))
         rows.append((
             agent_id, agent_id, od[0], od[1], from_node, to_node,
             dep, DEF_DEMAND_TYPE, DEF_PCE, DEF_INFORMATION_TYPE,
