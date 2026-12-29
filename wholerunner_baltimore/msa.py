@@ -781,10 +781,13 @@ def msa(bigloop, p, p_fix, p_realtime, seed=1, network='siouxfalls',
 
 
 
-    _ia = np.asarray(inputagent)
-    a0[:, 0] = _ia[:, 6]
-    a0[:, 1] = _ia[:, 4]
-    a0[:, 2] = _ia[:, 5]
+    # Extract only the numeric columns needed. np.asarray(inputagent)
+    # would build a fixed-width unicode array sized by the longest
+    # path_node_sequence string (~8k chars x 15 cols x 1.07M rows
+    # = 485 GiB on Baltimore) and die before iteration 1.
+    a0[:, 0] = [float(_r[6]) for _r in inputagent]
+    a0[:, 1] = [float(_r[4]) for _r in inputagent]
+    a0[:, 2] = [float(_r[5]) for _r in inputagent]
 
 
 

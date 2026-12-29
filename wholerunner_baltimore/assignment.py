@@ -700,7 +700,7 @@ def _assignment_impl(itr, choiceset, user, routelocation, weights, meanstd28, me
             # output_agent.csv zone columns are DTALite-version-specific;
             # the OD is iteration-invariant, so take it from the input.
             _oc = netconfig.OD_COLS
-            agentOD = np.array([[_r[_oc[0]], _r[_oc[1]]] for _r in inputagent])
+            agentOD = np.array([[_r[_oc[0]], _r[_oc[1]]] for _r in inputagent], dtype=float)
         else:
             agentOD = np.column_stack([
 
@@ -722,7 +722,7 @@ def _assignment_impl(itr, choiceset, user, routelocation, weights, meanstd28, me
         # output_agent.csv) can have fewer rows than dsize (built from
         # the input). Indexing it with range(dsize) then crashes with an
         # opaque IndexError ("index N is out of bounds"). Name the cause.
-        _n_agent_rows = int(np.asarray(agent).shape[0])
+        _n_agent_rows = int(agent.shape[0])
         if _n_agent_rows != dsize:
             raise RuntimeError(
                 "[baltimore] DTALite output has %d agents but input had "
@@ -2127,7 +2127,7 @@ def comassignment(
             # _assignment_impl -- output zone columns are
             # DTALite-version-specific, node cols never match).
             _oc = netconfig.OD_COLS
-            agentOD = np.array([[_r[_oc[0]], _r[_oc[1]]] for _r in inputagent])
+            agentOD = np.array([[_r[_oc[0]], _r[_oc[1]]] for _r in inputagent], dtype=float)
         else:
             agentOD = np.column_stack(
 
@@ -2170,7 +2170,7 @@ def comassignment(
             # _assignment_impl -- output zone columns are
             # DTALite-version-specific, node cols never match).
             _oc = netconfig.OD_COLS
-            agentOD = np.array([[_r[_oc[0]], _r[_oc[1]]] for _r in inputagent])
+            agentOD = np.array([[_r[_oc[0]], _r[_oc[1]]] for _r in inputagent], dtype=float)
         else:
             agentOD = np.column_stack(
 

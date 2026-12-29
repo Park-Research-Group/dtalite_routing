@@ -190,8 +190,11 @@ def _result_names(bigloop):
     """Per-iteration result files produced for a given ``bigloop``."""
     i = bigloop
     return [
-    # v41: only the four paper-metric files are harvested (see README).
+    # Harvest every file wholerunner collect requires (_BIGLOOP_REQUIRED);
+    # omitting UOinfor LinkMOE/TDMOE made collect reject every bigloop.
         f"{i}UOinfor_agent.csv",
+        f"{i}UOinfor_LinkMOE.csv",
+        f"{i}UOinfor_LinkTDMOE.csv",
         f"{i}predict_LinkMOE.csv",
         f"{i}actual_agent.csv",
         f"{i}actual_LinkMOE.csv",
