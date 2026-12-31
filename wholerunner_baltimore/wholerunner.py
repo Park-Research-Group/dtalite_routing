@@ -45,6 +45,12 @@ Usage:
       # rows in --results-dir are preserved (e.g. a calibration UE)
   python wholerunner.py --tests 1,3 --levels 20000,50000
   python wholerunner.py --tests 2 --skip-aggregation
+  python wholerunner.py --tests 2 --seed 42 --mpr-points 0,33,66 \
+      --ue-routes-from results_t1_seed42_600k_v4
+      # sweep-only MPR: Proposed at the listed points, UE-guidance at
+      # the listed points above 0 (0% is shared, 100% is the Test 1
+      # endpoint), reusing that Test 1 run's ue_routes.csv; no system
+      # jobs rerun, mpr_aggregate.py skipped (summary.csv is the table)
   python wholerunner.py --data-dir DTALite_Files --results-dir results
   python wholerunner.py --pool-file pool.csv --seeds 42 43
 
@@ -3088,7 +3094,19 @@ def write_run_manifest(results_root, args, tests, data_dir, status,
             lines.append("test1: baseline %s, four systems "
                          "(proposed bigloop 10, real-time 1-min, "
                          "real-time 10-min, UE)" % _baseline_desc())
-        if 2 in tests:
+        if 2 in tests and getattr(args, "ue_routes_from", None):
+            lines.append("test2: sweep-only MPR at %s, proposed "
+                         "points %s, UE-guidance points %s, "
+                         "ue_routes reused from %s (0%% shared, "
+                         "100%% = that run's Test 1 endpoint)"
+                         % (_baseline_desc(), args.mpr_points,
+                            ",".join(str(pt) for pt in
+                                     parse_int_list(
+                                         args.mpr_points,
+                                         "--mpr-points", lo=0, hi=100)
+                                     if pt > 0),
+                            args.ue_routes_from))
+        elif 2 in tests:
             lines.append("test2: MPR sweep at %s, proposed "
                          "bigloops 0-10, UE-guidance bigloops 1-10"
                          % _baseline_desc())
@@ -3711,6 +3729,41 @@ def build_jobs(args, tests, levels, mpr_points, results_root):
     # Test 2 sweeps (MPR sweep at the 50k baseline).
     if 2 in tests:
         t2 = os.path.join(results_root, "test2")
+        if getattr(args, "ue_routes_from", None):
+            # Sweep-only MPR (Baltimore battery): Proposed at the
+            # --mpr-points points, UE-guidance at the points above 0
+            # (0% is one shared point, run once as Proposed bigloop 0;
+            # 100% is not run -- it is the Test 1 Proposed/UE endpoint
+            # in the --ue-routes-from results dir). No system job is
+            # created, so nothing from Test 1 reruns.
+            p_pts = list(mpr_points)
+            u_pts = [pt for pt in mpr_points if pt > 0]
+            p_loops = [(pt, pt) for pt in p_pts]
+            jobs["t2-P"] = _job(
+                "t2-P", "T2 Proposed sweep", "v9", 2, BASELINE_LEVEL,
+                "proposed", V9_SCRIPTS,
+                os.path.join(t2, "proposed_sweep"), "sweep",
+                lambda sb, a, pp=p_pts: sweep_commands(
+                    "P", sb, a.seed, mpr_points=pp,
+                    network=a.network, engine=a.engine),
+                bigloops=p_loops, sub="P")
+            u_loops = [(pt, pt) for pt in u_pts]
+            existing = os.path.join(
+                os.path.abspath(args.ue_routes_from),
+                "test1", "ue", "ue_routes.csv")
+            log("Test 2 sweep-only: Proposed points %s, UE points %s, "
+                "ue_routes from %s" % (p_pts, u_pts, existing))
+            jobs["t2-U"] = _job(
+                "t2-U", "T2 UE sweep", "v9", 2, BASELINE_LEVEL, "ue",
+                UE_SWEEP_SCRIPTS, os.path.join(t2, "ue_sweep"),
+                "sweep",
+                lambda sb, a, pp=u_pts: sweep_commands(
+                    "U", sb, a.seed, mpr_points=pp,
+                    ue_routes_path=os.path.join(sb, "ue_routes.csv"),
+                    network=a.network, engine=a.engine),
+                bigloops=u_loops, sub="U")
+            jobs["t2-U"]["ue_routes_src"] = existing
+            return jobs, extra
         p_loops = [(n, 0 if n == 0 else n * 10) for n in range(0, 11)]
         jobs["t2-P"] = _job(
             "t2-P", "T2 Proposed sweep", "v9", 2, BASELINE_LEVEL,
@@ -3957,6 +4010,18 @@ def parse_args(argv=None):
                          "in the summaries read 0.0 until this flag is "
                          "given. Sioux Falls settings are untouched "
                          "either way.")
+    ap.add_argument("--ue-routes-from", default=None, metavar="DIR",
+                    help="Sweep-only MPR: run ONLY the Test 2 sweeps "
+                         "at --mpr-points (Proposed at every listed "
+                         "point, UE-guidance at the listed points "
+                         "above 0; 0%% is shared and 100%% is the "
+                         "Test 1 endpoint, neither rerun for UE), "
+                         "reusing DIR/test1/ue/ue_routes.csv from a "
+                         "finished Test 1 run. Requires --tests 2 "
+                         "and an explicit --seed; --results-dir must "
+                         "differ from DIR. mpr_aggregate.py is "
+                         "skipped (it assumes 10%% increments); "
+                         "summary.csv carries one row per point.")
     ap.add_argument("--skip-aggregation", action="store_true",
                     help="Test 2: run both MPR sweeps but skip the "
                          "mpr_aggregate.py step")
@@ -4171,6 +4236,54 @@ def main(argv=None):
                   % (", ".join(_bad), tests, levels,
                      ", ".join(sorted(_expected))), file=sys.stderr)
             sys.exit(2)
+    if getattr(args, "ue_routes_from", None):
+        # Sweep-only MPR guards, all before generation/auto-clear:
+        # a wrong ue_routes.csv or a results dir pointed at the
+        # Test 1 folder would waste days or destroy the endpoint.
+        if tests != [2]:
+            print("ERROR: --ue-routes-from is sweep-only MPR and "
+                  "requires --tests 2 alone; got --tests %s" % tests,
+                  file=sys.stderr)
+            sys.exit(2)
+        if not seed_given:
+            print("ERROR: --ue-routes-from requires an explicit "
+                  "--seed (ue_routes.csv is seed-specific); refusing "
+                  "the default seed list", file=sys.stderr)
+            sys.exit(2)
+        if only_jobs or args.mode == "calibration":
+            print("ERROR: --ue-routes-from cannot combine with "
+                  "--only-jobs or --mode calibration",
+                  file=sys.stderr)
+            sys.exit(2)
+        if 100 in mpr_points:
+            print("ERROR: --mpr-points must not include 100 with "
+                  "--ue-routes-from: 100%% is the Test 1 endpoint "
+                  "being reused, not a sweep point to rerun",
+                  file=sys.stderr)
+            sys.exit(2)
+        if not any(pt > 0 for pt in mpr_points):
+            print("ERROR: --mpr-points %s has no point above 0; the "
+                  "UE sweep would be empty" % mpr_points,
+                  file=sys.stderr)
+            sys.exit(2)
+        _ue_src = os.path.join(os.path.abspath(args.ue_routes_from),
+                               "test1", "ue", "ue_routes.csv")
+        if not _csv_has_data_row(_ue_src):
+            print("ERROR: --ue-routes-from: %s is missing or has no "
+                  "data rows; point it at a finished Test 1 results "
+                  "dir" % _ue_src, file=sys.stderr)
+            sys.exit(2)
+        if os.path.abspath(args.results_dir) == os.path.abspath(
+                args.ue_routes_from):
+            print("ERROR: --results-dir must differ from "
+                  "--ue-routes-from (%s): auto-clear would delete "
+                  "the Test 1 summary.csv being reused as the 100%% "
+                  "endpoint" % args.ue_routes_from, file=sys.stderr)
+            sys.exit(2)
+        log("sweep-only MPR: Proposed points %s, UE points %s, "
+            "ue_routes %s; 0%% shared, 100%% = Test 1 endpoint in %s"
+            % (mpr_points, [pt for pt in mpr_points if pt > 0],
+               _ue_src, args.ue_routes_from))
     if args.network == "baltimore" and BASELINE_LEVEL not in levels:
         log("WARNING: --baseline-level %d is not one of the Test 3 levels "
             "%s -- Test 3 will not re-run the baseline level; pass "
@@ -4803,8 +4916,12 @@ def main(argv=None):
     # Filesystem-based: verifies the per-bigloop dirs actually exist under
     # results/test2/, instead of trusting the in-memory outcomes dict.
     if 2 in tests:
-        if args.skip_aggregation:
-            log("Test 2: aggregation skipped (--skip-aggregation)")
+        if args.skip_aggregation or getattr(
+                args, "ue_routes_from", None):
+            log("Test 2: aggregation skipped (%s)"
+                % ("--skip-aggregation" if args.skip_aggregation
+                   else "sweep-only MPR: mpr_aggregate.py assumes "
+                        "10% increments; summary.csv is the table"))
             agg_status = "skipped"
             if tracker:
                 tracker.finish("t2-agg", True, "skipped")
